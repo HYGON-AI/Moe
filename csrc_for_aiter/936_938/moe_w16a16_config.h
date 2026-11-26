@@ -97,6 +97,12 @@ namespace at
             launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_DOWN<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, T>(params);
         }
 
+        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int WARP_M, int WARP_N, int WARP_K, bool IS_DOWN, bool DOUBLE_BUF_B, bool NT_STORE, typename T>
+        void kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM(const GemmParams3<T> &params)
+        {
+            launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<BLOCK_SIZE_M, BLOCK_SIZE_N, WARP_M, WARP_N, WARP_K, IS_DOWN, DOUBLE_BUF_B, NT_STORE, T>(params);
+        }
+
         template <typename T>
         using KernelFunc4 = std::function<void(const GemmParams3<T> &)>;
 
@@ -211,6 +217,9 @@ namespace at
                 {192, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP<32, 32, 64, 16, 32, 32, T>},
                 {193, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP<32, 64, 64, 16, 64, 32, T>},
                 {195, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP<64, 32, 64, 16, 32, 32, T>},
+                {201, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<64, 256, 64, 64, 64, false, false, true, T>},
+                {202, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<64, 256, 64, 64, 64, false, true, true, T>},
+                {204, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<64, 256, 64, 64, 32, false, true, true, T>},
             };
         }
 
@@ -273,6 +282,7 @@ namespace at
                 {192, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_DOWN<32, 32, 64, 16, 32, 32, T>},
                 {193, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_DOWN<32, 64, 64, 16, 64, 32, T>},
                 {195, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_DOWN<64, 32, 64, 16, 32, 32, T>},
+                {206, &kernel_launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<64, 512, 64, 128, 32, true, false, true, T>},
             };
         }
 

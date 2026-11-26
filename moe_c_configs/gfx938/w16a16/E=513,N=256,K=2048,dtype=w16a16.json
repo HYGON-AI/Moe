@@ -1,0 +1,118 @@
+{
+    "1": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 313
+    },
+    "2": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 304
+    },
+    "4": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "7": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "8": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "10": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "13": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "16": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "18": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "20": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "22": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "32": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "64": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "128": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "256": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "512": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 305
+    },
+    "700": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 193
+    },
+    "1024": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 38
+    },
+    "2000": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "2048": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "4000": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 204
+    },
+    "4096": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 204
+    },
+    "5794": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "5800": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "8192": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "9603": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 202
+    },
+    "12000": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 201
+    },
+    "12332": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 201
+    },
+    "16384": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 201
+    }
+}

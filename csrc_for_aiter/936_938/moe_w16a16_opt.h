@@ -1009,5 +1009,424 @@ namespace at
       }
     }
 
+
+
+
+    /****************************************prefill bypass-LDS/bpermute kernel*************************************************/
+
+    template <
+        typename Element,
+        int BLOCK_M,
+        int BLOCK_N,
+        int WARP_M,
+        int WARP_N,
+        int WARP_K,
+        bool IS_DOWN,
+        bool DOUBLE_BUF_B,
+        bool NT_STORE>
+    __attribute__((hcu_co_issue_vgpr_size(256)))
+    __global__ void __launch_bounds__((BLOCK_M / WARP_M) * (BLOCK_N / WARP_N) * 64, 1)
+    MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM(
+        const Element *__restrict__ input,
+        const Element *__restrict__ qweight,
+        Element *__restrict__ output,
+        const float *__restrict__ topk_weights,
+        const int32_t *__restrict__ sorted_token_ids,
+        const int32_t *__restrict__ expert_ids,
+        const int32_t *__restrict__ num_tokens_post_pad,
+        uint32_t size_m,
+        uint32_t size_n,
+        uint32_t size_k,
+        uint32_t size_kb,
+        uint32_t sorted_token_lens,
+        uint32_t top_k,
+        uint32_t delta,
+        uint32_t expert_num)
+    {
+      constexpr int WARP_N_NUM = BLOCK_N / WARP_N;
+      constexpr int WARP_M_NUM = BLOCK_M / WARP_M;
+      constexpr int WARP_NUM = WARP_M_NUM * WARP_N_NUM;
+      constexpr int MFMA_M = 16;
+      constexpr int MFMA_N = 16;
+      constexpr int MFMA_K = 16;
+      constexpr int MARLIN_K = 16;
+      constexpr int MARLIN_N = 32;
+      constexpr int BYTES_PER_ELEM = 2;
+
+      const int bidx = blockIdx.z;
+      const int bidy = blockIdx.y;
+
+      if (bidx * BLOCK_M >= num_tokens_post_pad[0])
+        return;
+      const int first_tok = sorted_token_ids[bidx * BLOCK_M];
+      if constexpr (IS_DOWN)
+      {
+        if (!w16a16_ck_valid_down(first_tok, size_m, top_k))
+          return;
+      }
+      else
+      {
+        if (!w16a16_ck_valid_up(first_tok, size_m, top_k))
+          return;
+      }
+
+      const int32_t expert_id = expert_ids[bidx / delta];
+      if (expert_id < 0 || static_cast<uint32_t>(expert_id) >= expert_num)
+        return;
+
+      const int real_size_n = (size_n * size_kb) / size_k;
+      const uint64_t expert_offset = static_cast<uint64_t>(size_n) * size_kb * expert_id;
+      const uint64_t qweight_offset = expert_offset + static_cast<uint64_t>(bidy) * (BLOCK_N / MARLIN_N) * (MARLIN_K * MARLIN_N);
+      const Element *g_qweight = qweight + qweight_offset;
+      Element *g_output = output + bidy * BLOCK_N;
+
+      const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+      const int lane_id = threadIdx.x & 63;
+      const int row_id = lane_id & 15;
+      const int col_id = lane_id >> 4;
+      const int warp_n_id = warp_id % WARP_N_NUM;
+      const int warp_m_id = warp_id / WARP_N_NUM;
+
+      extern __shared__ uint8_t smem[];
+      Element *A_lds = reinterpret_cast<Element *>(smem);
+      constexpr int A_STAGE_ELEMS = BLOCK_M * WARP_K;
+
+      constexpr int VEC_ELEMS = 8;
+      constexpr int THREADS_PER_ROW = WARP_K / VEC_ELEMS;
+      constexpr int ROWS_PER_WAVE = 64 / THREADS_PER_ROW;
+      constexpr int TOTAL_A_WAVES = BLOCK_M / ROWS_PER_WAVE;
+      constexpr int A_LOADS_PER_WARP = (TOTAL_A_WAVES + WARP_NUM - 1) / WARP_NUM;
+
+      constexpr int PER_PHASE = (WARP_K == 32) ? 2 : 1;
+      constexpr int MAX_PHASE = THREADS_PER_ROW;
+
+      const int lane_m_a = lane_id / THREADS_PER_ROW;
+      const int lane_k_a = lane_id & (THREADS_PER_ROW - 1);
+      const int seqlen_A_stride = size_k * BYTES_PER_ELEM;
+
+      int precompute_A_gvOffset[A_LOADS_PER_WARP];
+      int precompute_A_lds_wr[A_LOADS_PER_WARP];
+#pragma unroll
+      for (int load = 0; load < A_LOADS_PER_WARP; ++load)
+      {
+        const int wave_idx = load * WARP_NUM + warp_id;
+        if (wave_idx < TOTAL_A_WAVES)
+        {
+          const int block_row = wave_idx * ROWS_PER_WAVE + lane_m_a;
+          const int s_tok = sorted_token_ids[std::min(bidx * BLOCK_M + block_row, static_cast<int>(sorted_token_lens - 1))];
+          int g_row;
+          if constexpr (IS_DOWN)
+          {
+            g_row = std::min(w16a16_ck_flat_id(s_tok, top_k), static_cast<int>(size_m - 1));
+          }
+          else
+          {
+            g_row = std::min(w16a16_ck_token_id(s_tok), static_cast<int>(size_m - 1));
+          }
+          const int phase = (block_row / PER_PHASE) & (MAX_PHASE - 1);
+          const int col_swiz = lane_k_a ^ phase;
+          precompute_A_gvOffset[load] = g_row * seqlen_A_stride + col_swiz * (VEC_ELEMS * BYTES_PER_ELEM);
+          precompute_A_lds_wr[load] = wave_idx * 64 * VEC_ELEMS;
+        }
+        else
+        {
+          precompute_A_gvOffset[load] = 0;
+          precompute_A_lds_wr[load] = 0;
+        }
+      }
+
+      constexpr int WM_TILES = WARP_M / MFMA_M;
+      constexpr int WN_MARLIN = WARP_N / MARLIN_N;
+      constexpr int WN_TILES = WARP_N / MFMA_N;
+      constexpr int WK_TILES = WARP_K / MFMA_K;
+
+      int precompute_A_lds_rd[WM_TILES][WK_TILES];
+#pragma unroll
+      for (int mt = 0; mt < WM_TILES; ++mt)
+      {
+        const int block_row = warp_m_id * WARP_M + mt * MFMA_M + row_id;
+        const int phase = (block_row / PER_PHASE) & (MAX_PHASE - 1);
+        const int row_base_dw = block_row * (WARP_K / 2);
+#pragma unroll
+        for (int kt = 0; kt < WK_TILES; ++kt)
+        {
+          const int col4 = kt * 4 + col_id;
+          const int chunk8 = col4 >> 1;
+          const int half_in_8 = col4 & 1;
+          const int swiz_chunk8 = chunk8 ^ phase;
+          precompute_A_lds_rd[mt][kt] = row_base_dw + swiz_chunk8 * 4 + half_in_8 * 2;
+        }
+      }
+
+      w16_union_vec<Element, 4> A_reg[WM_TILES][WK_TILES];
+      constexpr int B_BUFS = DOUBLE_BUF_B ? 2 : 1;
+      w16_union_vec<Element, 8> B_reg[B_BUFS][WN_MARLIN][WK_TILES];
+      floatx4 C_reg[WM_TILES * WN_TILES];
+#pragma unroll
+      for (int i = 0; i < WM_TILES * WN_TILES; ++i)
+      {
+        C_reg[i] = {0.0f, 0.0f, 0.0f, 0.0f};
+      }
+
+      auto load_A_stage = [&](int k_step, auto stage_c)
+      {
+        constexpr int stage = decltype(stage_c)::value;
+        const int gsOffset = k_step * WARP_K * BYTES_PER_ELEM;
+        constexpr int stage_lds_base = stage * A_STAGE_ELEMS;
+#pragma unroll
+        for (int load = 0; load < A_LOADS_PER_WARP; ++load)
+        {
+          if (load * WARP_NUM + warp_id < TOTAL_A_WAVES)
+          {
+            buffer_load_lds_dwordx4(
+                input, A_lds,
+                stage_lds_base + precompute_A_lds_wr[load],
+                precompute_A_gvOffset[load],
+                gsOffset);
+          }
+        }
+      };
+
+      const Element *B_warp_base = g_qweight + warp_n_id * WN_MARLIN * 512 + lane_id * 8;
+      const int k_stride_B = WK_TILES * size_n;
+
+      auto load_B_stage = [&](int k_step, auto buf_c)
+      {
+        constexpr int buf_idx = DOUBLE_BUF_B ? decltype(buf_c)::value : 0;
+        const Element *B_ptr = B_warp_base + static_cast<uint64_t>(k_step) * k_stride_B;
+#pragma unroll
+        for (int nt = 0; nt < WN_MARLIN; ++nt)
+        {
+#pragma unroll
+          for (int kt = 0; kt < WK_TILES; ++kt)
+          {
+            B_reg[buf_idx][nt][kt].int4_array[0] =
+                *reinterpret_cast<const intx4 *>(B_ptr + nt * 512 + kt * size_n);
+          }
+        }
+      };
+
+      using v4elem_t = typename w16_vec<Element, 4>::type;
+      v4elem_t *A_lds_v4 = reinterpret_cast<v4elem_t *>(A_lds);
+
+      auto read_A_lds = [&](auto stage_c)
+      {
+        constexpr int stage = decltype(stage_c)::value;
+        constexpr int stage_dw_off = stage * (A_STAGE_ELEMS / 2);
+#pragma unroll
+        for (int kt = 0; kt < WK_TILES; ++kt)
+        {
+#pragma unroll
+          for (int mt = 0; mt < WM_TILES; ++mt)
+          {
+            w16_inline_ds_read2_b32_no_wait(
+                A_lds_v4,
+                precompute_A_lds_rd[mt][kt] + stage_dw_off,
+                A_reg[mt][kt].int2_array[0],
+                1);
+          }
+        }
+      };
+
+      auto compute_mfma = [&](auto buf_c)
+      {
+        constexpr int buf_idx = DOUBLE_BUF_B ? decltype(buf_c)::value : 0;
+#pragma unroll
+        for (int kt = 0; kt < WK_TILES; ++kt)
+        {
+#pragma unroll
+          for (int mt = 0; mt < WM_TILES; ++mt)
+          {
+#pragma unroll
+            for (int nt = 0; nt < WN_MARLIN; ++nt)
+            {
+#pragma unroll
+              for (int sub = 0; sub < 2; ++sub)
+              {
+                const int c_idx = mt * WN_TILES + nt * 2 + sub;
+                C_reg[c_idx] = mmac<Element>(
+                    *reinterpret_cast<const v4elem_t *>(&A_reg[mt][kt].scalar_array[0]),
+                    *reinterpret_cast<const v4elem_t *>(&B_reg[buf_idx][nt][kt].int2_array[sub]),
+                    C_reg[c_idx]);
+              }
+            }
+          }
+        }
+      };
+
+      using C0 = std::integral_constant<int, 0>;
+      using C1 = std::integral_constant<int, 1>;
+      const int num_k_steps = size_k / WARP_K;
+
+      if constexpr (DOUBLE_BUF_B)
+      {
+        load_A_stage(0, C0{});
+        load_B_stage(0, C0{});
+        vmcnt_wait(0);
+        read_A_lds(C0{});
+        lgkmcnt_wait(0);
+
+        for (int k = 0; k < num_k_steps - 2; k += 2)
+        {
+          load_A_stage(k + 1, C1{});
+          load_B_stage(k + 1, C1{});
+          compute_mfma(C0{});
+          vmcnt_wait(0);
+          read_A_lds(C1{});
+          lgkmcnt_wait(0);
+
+          load_A_stage(k + 2, C0{});
+          load_B_stage(k + 2, C0{});
+          compute_mfma(C1{});
+          vmcnt_wait(0);
+          read_A_lds(C0{});
+          lgkmcnt_wait(0);
+        }
+
+        load_A_stage(num_k_steps - 1, C1{});
+        load_B_stage(num_k_steps - 1, C1{});
+        compute_mfma(C0{});
+        vmcnt_wait(0);
+        read_A_lds(C1{});
+        lgkmcnt_wait(0);
+        compute_mfma(C1{});
+      }
+      else
+      {
+        load_A_stage(0, C0{});
+        vmcnt_wait(0);
+
+        for (int k = 0; k < num_k_steps - 2; k += 2)
+        {
+          load_A_stage(k + 1, C1{});
+          load_B_stage(k, C0{});
+          read_A_lds(C0{});
+          lgkmcnt_wait(0);
+          compute_mfma(C0{});
+          vmcnt_wait(0);
+
+          load_A_stage(k + 2, C0{});
+          load_B_stage(k + 1, C0{});
+          read_A_lds(C1{});
+          lgkmcnt_wait(0);
+          compute_mfma(C0{});
+          vmcnt_wait(0);
+        }
+
+        load_A_stage(num_k_steps - 1, C1{});
+        load_B_stage(num_k_steps - 2, C0{});
+        read_A_lds(C0{});
+        lgkmcnt_wait(0);
+        compute_mfma(C0{});
+        vmcnt_wait(0);
+
+        load_B_stage(num_k_steps - 1, C0{});
+        read_A_lds(C1{});
+        lgkmcnt_wait(0);
+        compute_mfma(C0{});
+      }
+
+      using vec_u32_4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+      const int n_col_base = warp_n_id * WARP_N + col_id * 8;
+
+#pragma unroll
+      for (int mt = 0; mt < WM_TILES; ++mt)
+      {
+        const int block_row = warp_m_id * WARP_M + mt * MFMA_M + row_id;
+        const int s_tok = sorted_token_ids[std::min(bidx * BLOCK_M + block_row, static_cast<int>(sorted_token_lens - 1))];
+        const int flat_id = w16a16_ck_flat_id(s_tok, top_k);
+        const bool valid_row = IS_DOWN ? w16a16_ck_valid_down(s_tok, size_m, top_k) : w16a16_ck_valid_up(s_tok, size_m, top_k);
+        float w_val = 1.0f;
+        if constexpr (IS_DOWN)
+        {
+          w_val = valid_row ? topk_weights[std::min(flat_id, static_cast<int>(size_m - 1))] : 0.0f;
+        }
+        Element *row_out_ptr = g_output + static_cast<uint64_t>(flat_id) * real_size_n;
+
+#pragma unroll
+        for (int nt = 0; nt < WN_MARLIN; ++nt)
+        {
+          const floatx4 c0 = C_reg[mt * WN_TILES + nt * 2 + 0];
+          const floatx4 c1 = C_reg[mt * WN_TILES + nt * 2 + 1];
+
+          vec_u32_4 out_vec;
+#pragma unroll
+          for (int r = 0; r < 4; ++r)
+          {
+            float v0 = c0[r];
+            float v1 = c1[r];
+            if constexpr (IS_DOWN)
+            {
+              v0 *= w_val;
+              v1 *= w_val;
+            }
+            const uint32_t packed =
+                (static_cast<uint32_t>(w16_f32_to_f16<Element>(v1)) << 16) |
+                static_cast<uint32_t>(w16_f32_to_f16<Element>(v0));
+            const uint32_t g0 = __builtin_amdgcn_ds_bpermute((row_id + 0) << 2, packed);
+            const uint32_t g1 = __builtin_amdgcn_ds_bpermute((row_id + 16) << 2, packed);
+            const uint32_t g2 = __builtin_amdgcn_ds_bpermute((row_id + 32) << 2, packed);
+            const uint32_t g3 = __builtin_amdgcn_ds_bpermute((row_id + 48) << 2, packed);
+            if (col_id == r)
+            {
+              out_vec[0] = g0;
+              out_vec[1] = g1;
+              out_vec[2] = g2;
+              out_vec[3] = g3;
+            }
+          }
+
+          const int col_n = n_col_base + nt * MARLIN_N;
+          if (valid_row && (bidy * BLOCK_N + col_n < real_size_n))
+          {
+            vec_u32_4 *dst = reinterpret_cast<vec_u32_4 *>(row_out_ptr + col_n);
+            if constexpr (NT_STORE)
+            {
+              __builtin_nontemporal_store(out_vec, dst);
+            }
+            else
+            {
+              *dst = out_vec;
+            }
+          }
+        }
+      }
+    }
+
+    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int WARP_M, int WARP_N, int WARP_K, bool IS_DOWN, bool DOUBLE_BUF_B, bool NT_STORE, typename T>
+    void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM(const GemmParams3<T> &params)
+    {
+      constexpr int WARP_NUM = (BLOCK_SIZE_M / WARP_M) * (BLOCK_SIZE_N / WARP_N);
+      const int real_size_n = (params.size_n * params.size_kofb) / params.size_k;
+      const int lds_size = 2 * BLOCK_SIZE_M * WARP_K * 2;
+
+      dim3 blockDim(WARP_NUM * 64, 1, 1);
+      dim3 gridDim(1, DIV_ceil(real_size_n, BLOCK_SIZE_N), DIVIDE(params.sorted_token_lens, BLOCK_SIZE_M));
+
+      const hipStream_t stream = at::cuda::getCurrentHIPStream();
+      MOE_W16A16_MARLIN_HIP_NT_PREFILL_BYPASS_LDS_BPERM<T, BLOCK_SIZE_M, BLOCK_SIZE_N, WARP_M, WARP_N, WARP_K, IS_DOWN, DOUBLE_BUF_B, NT_STORE><<<gridDim, blockDim, lds_size, stream>>>(
+          params.ptr_A,
+          params.ptr_B0,
+          params.ptr_C,
+          params.topk_weights,
+          params.sorted_token_ids,
+          params.expert_ids,
+          params.num_tokens_post_pad_ptr,
+          params.size_m,
+          params.size_n,
+          params.size_k,
+          params.size_kofb,
+          params.sorted_token_lens,
+          params.top_k,
+          params.delta,
+          params.expert_num);
+
+      auto err = cudaGetLastError();
+      if (err != cudaSuccess)
+      {
+        printf("CUDA error in prefill_bypass_lds_bperm: %s\n", cudaGetErrorString(err));
+      }
+    }
+
   } // namespace native
 } // namespace at
