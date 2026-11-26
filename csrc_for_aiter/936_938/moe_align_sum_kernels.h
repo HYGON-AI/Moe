@@ -1304,6 +1304,327 @@ void moe_c_moe_sum(torch::Tensor &input,   // [num_tokens, topk, hidden_size]
   }
 }
 
+namespace moe_c {
+
+__device__ __forceinline__ int32_t ck_pack_route(int32_t route, int32_t topk) {
+  int32_t tok = route / topk;
+  int32_t k_idx = route - tok * topk;
+  return (k_idx << 24) | tok;
+}
+
+__device__ __forceinline__ uint32_t ck_warp_bitonic_sort_u32(uint32_t val, int lane) {
+#pragma unroll
+  for (int k = 2; k <= 64; k <<= 1) {
+    const bool asc = ((lane & k) == 0);
+#pragma unroll
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      const uint32_t other = __shfl_xor(val, j, 64);
+      const bool swap = ((lane & j) == 0) ? (asc ? (val > other) : (val < other))
+                                          : (asc ? (val < other) : (val > other));
+      val = swap ? other : val;
+    }
+  }
+  return val;
+}
+
+__device__ __forceinline__ int32_t ck_warp_inclusive_sum(int32_t val, int lane) {
+#pragma unroll
+  for (int offset = 1; offset < 64; offset <<= 1) {
+    const int32_t n = __shfl_up(val, offset, 64);
+    if (lane >= offset) val += n;
+  }
+  return val;
+}
+
+template <int BLOCK_THREADS>
+__device__ __forceinline__ int32_t ck_block_inclusive_sum(int32_t val, int32_t* s_warp_totals, int32_t& block_total) {
+  constexpr int NUM_WARPS = BLOCK_THREADS / 64;
+  const int lane = threadIdx.x & 63;
+  const int wid = threadIdx.x >> 6;
+  int32_t wsum = ck_warp_inclusive_sum(val, lane);
+  if (lane == 63) {
+    s_warp_totals[wid] = wsum;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    int32_t wt = (lane < NUM_WARPS) ? s_warp_totals[lane] : 0;
+    wt = ck_warp_inclusive_sum(wt, lane);
+    if (lane < NUM_WARPS) s_warp_totals[lane] = wt;
+  }
+  __syncthreads();
+  block_total = s_warp_totals[NUM_WARPS - 1];
+  return (wid > 0) ? (wsum + s_warp_totals[wid - 1]) : wsum;
+}
+
+__global__ void __launch_bounds__(64)
+fast_warp64_moe_align_ck_packed_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t num_experts,
+    int32_t block_size,
+    int32_t num_routes,
+    int32_t topk,
+    int32_t num_tokens) {
+  const int lane = threadIdx.x;
+  uint32_t key = 0xFFFFFFFFu;
+  if (lane < num_routes) {
+    const int32_t e = topk_ids[lane];
+    if (e >= 0 && e < num_experts) {
+      key = (static_cast<uint32_t>(e) << 11) | static_cast<uint32_t>(lane);
+    }
+  }
+  key = ck_warp_bitonic_sort_u32(key, lane);
+  const bool valid = (key != 0xFFFFFFFFu);
+  const uint32_t my_e = key >> 11;
+  const uint32_t prev_key = __shfl_up(key, 1, 64);
+  const int32_t is_start = valid ? ((lane == 0 || my_e != (prev_key >> 11)) ? 1 : 0) : 0;
+
+  const int32_t run_id_p1 = ck_warp_inclusive_sum(is_start, lane);
+  const int32_t total_runs = __shfl(run_id_p1, 63, 64);
+  const int32_t valid_cnt_p = ck_warp_inclusive_sum(valid ? 1 : 0, lane);
+  const int32_t total_valid = __shfl(valid_cnt_p, 63, 64);
+
+  __shared__ int32_t s_run_start[65];
+  __shared__ int32_t s_run_expert[64];
+  __shared__ int32_t s_run_blk_off[65];
+
+  if (valid && is_start) {
+    const int32_t r = run_id_p1 - 1;
+    s_run_start[r] = lane;
+    s_run_expert[r] = static_cast<int32_t>(my_e);
+  }
+  if (lane == 0) {
+    s_run_start[total_runs] = total_valid;
+  }
+
+  int32_t nb = 0;
+  if (lane < total_runs) {
+    const int32_t cnt = s_run_start[lane + 1] - s_run_start[lane];
+    nb = (cnt + block_size - 1) / block_size;
+  }
+  const int32_t blk_inc = ck_warp_inclusive_sum(nb, lane);
+  const int32_t blk_exc = blk_inc - nb;
+  const int32_t total_blocks = __shfl(blk_inc, 63, 64);
+
+  if (lane < total_runs) {
+    s_run_blk_off[lane] = blk_exc;
+    const int32_t e = s_run_expert[lane];
+    for (int b = 0; b < nb; ++b) {
+      expert_ids[blk_exc + b] = e;
+    }
+  }
+  if (lane == 0) {
+    *total_tokens_post_pad = total_blocks * block_size;
+  }
+
+  const int32_t total_padded = total_blocks * block_size;
+  for (int pos = lane; pos < total_padded; pos += 64) {
+    sorted_token_ids[pos] = num_tokens;
+  }
+
+  if (valid) {
+    const int32_t r = run_id_p1 - 1;
+    const int32_t off_in_run = lane - s_run_start[r];
+    const int32_t out_pos = s_run_blk_off[r] * block_size + off_in_run;
+    const int32_t route = static_cast<int32_t>(key & 0x7FFu);
+    sorted_token_ids[out_pos] = ck_pack_route(route, topk);
+  }
+}
+
+template <int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS)
+fast_bitonic_moe_align_ck_packed_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t* __restrict__ expert_ids,
+    int32_t* __restrict__ total_tokens_post_pad,
+    int32_t num_experts,
+    int32_t block_size,
+    int32_t num_routes,
+    int32_t topk,
+    int32_t num_tokens) {
+  __shared__ uint32_t s_keys[BLOCK_THREADS];
+  __shared__ int32_t s_run_start[BLOCK_THREADS + 1];
+  __shared__ int32_t s_run_expert[BLOCK_THREADS];
+  __shared__ int32_t s_run_blk_off[BLOCK_THREADS + 1];
+  __shared__ int32_t s_warp_totals[16];
+  __shared__ int32_t s_total_valid;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 63;
+
+  uint32_t key = 0xFFFFFFFFu;
+  if (tid < num_routes) {
+    const int32_t e = topk_ids[tid];
+    if (e >= 0 && e < num_experts) {
+      key = (static_cast<uint32_t>(e) << 11) | static_cast<uint32_t>(tid);
+    }
+  }
+
+  const bool warp_desc = ((tid & 64) != 0);
+#pragma unroll
+  for (int k = 2; k <= 64; k <<= 1) {
+    const bool asc = (k == 64) ? !warp_desc : (((lane & k) == 0) ^ warp_desc);
+#pragma unroll
+    for (int j = k >> 1; j > 0; j >>= 1) {
+      const uint32_t other = __shfl_xor(key, j, 64);
+      const bool swap = ((lane & j) == 0) ? (asc ? (key > other) : (key < other))
+                                          : (asc ? (key < other) : (key > other));
+      key = swap ? other : key;
+    }
+  }
+
+  s_keys[tid] = key;
+  __syncthreads();
+
+#pragma unroll
+  for (int k = 128; k <= BLOCK_THREADS; k <<= 1) {
+    const bool asc = ((tid & k) == 0);
+    for (int j = k >> 1; j >= 64; j >>= 1) {
+      const int partner = tid ^ j;
+      const uint32_t a = s_keys[tid];
+      const uint32_t b = s_keys[partner];
+      const bool swap = ((tid & j) == 0) ? (asc ? (a > b) : (a < b))
+                                         : (asc ? (a < b) : (a > b));
+      __syncthreads();
+      s_keys[tid] = swap ? b : a;
+      __syncthreads();
+    }
+    uint32_t v = s_keys[tid];
+#pragma unroll
+    for (int j = 32; j > 0; j >>= 1) {
+      const uint32_t other = __shfl_xor(v, j, 64);
+      const bool swap = ((lane & j) == 0) ? (asc ? (v > other) : (v < other))
+                                          : (asc ? (v < other) : (v > other));
+      v = swap ? other : v;
+    }
+    s_keys[tid] = v;
+    __syncthreads();
+  }
+
+  key = s_keys[tid];
+  const bool valid = (key != 0xFFFFFFFFu);
+  const uint32_t my_e = key >> 11;
+  const int32_t is_start = valid ? ((tid == 0 || my_e != (s_keys[tid - 1] >> 11)) ? 1 : 0) : 0;
+
+  int32_t total_runs = 0;
+  const int32_t run_id_p1 = ck_block_inclusive_sum<BLOCK_THREADS>(is_start, s_warp_totals, total_runs);
+
+  if (tid == 0) {
+    s_total_valid = (s_keys[0] == 0xFFFFFFFFu) ? 0 : BLOCK_THREADS;
+  }
+  __syncthreads();
+
+  if (valid) {
+    if (is_start) {
+      const int32_t r = run_id_p1 - 1;
+      s_run_start[r] = tid;
+      s_run_expert[r] = static_cast<int32_t>(my_e);
+    }
+    if (tid + 1 < BLOCK_THREADS && s_keys[tid + 1] == 0xFFFFFFFFu) {
+      s_total_valid = tid + 1;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    s_run_start[total_runs] = s_total_valid;
+  }
+  __syncthreads();
+
+  int32_t nb = 0;
+  if (tid < total_runs) {
+    const int32_t cnt = s_run_start[tid + 1] - s_run_start[tid];
+    nb = (cnt + block_size - 1) / block_size;
+  }
+  int32_t total_blocks = 0;
+  const int32_t blk_inc = ck_block_inclusive_sum<BLOCK_THREADS>(nb, s_warp_totals, total_blocks);
+  const int32_t blk_exc = blk_inc - nb;
+
+  if (tid < total_runs) {
+    s_run_blk_off[tid] = blk_exc;
+    const int32_t e = s_run_expert[tid];
+    for (int b = 0; b < nb; ++b) {
+      expert_ids[blk_exc + b] = e;
+    }
+  }
+  if (tid == 0) {
+    *total_tokens_post_pad = total_blocks * block_size;
+  }
+
+  const int32_t total_padded = total_blocks * block_size;
+  for (int pos = tid; pos < total_padded; pos += BLOCK_THREADS) {
+    sorted_token_ids[pos] = num_tokens;
+  }
+  __syncthreads();
+
+  if (valid) {
+    const int32_t r = run_id_p1 - 1;
+    const int32_t off_in_run = tid - s_run_start[r];
+    const int32_t out_pos = s_run_blk_off[r] * block_size + off_in_run;
+    const int32_t route = static_cast<int32_t>(key & 0x7FFu);
+    sorted_token_ids[out_pos] = ck_pack_route(route, topk);
+  }
+}
+
+__global__ void pack_ck_routes_inplace_kernel(
+    int32_t* __restrict__ sorted_token_ids,
+    int32_t num_slots,
+    int32_t topk) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_slots) {
+    sorted_token_ids[idx] = ck_pack_route(sorted_token_ids[idx], topk);
+  }
+}
+
+} // namespace moe_c
+
+void moe_c_moe_align_block_size_ck_packed(torch::Tensor topk_ids,
+                                          int64_t num_experts,
+                                          int64_t block_size,
+                                          torch::Tensor sorted_token_ids,
+                                          torch::Tensor experts_ids,
+                                          torch::Tensor num_tokens_post_pad) {
+  const int32_t num_tokens = static_cast<int32_t>(topk_ids.size(0));
+  const int32_t topk = static_cast<int32_t>(topk_ids.size(1));
+  const int32_t num_routes = num_tokens * topk;
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  if (topk_ids.scalar_type() == at::ScalarType::Int &&
+      num_routes <= 256 &&
+      num_experts > 0 && num_experts < (1 << 20)) {
+    if (num_routes <= 64) {
+      moe_c::fast_warp64_moe_align_ck_packed_kernel<<<1, 64, 0, stream>>>(
+          topk_ids.data_ptr<int32_t>(), sorted_token_ids.data_ptr<int32_t>(),
+          experts_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(block_size),
+          num_routes, topk, num_tokens);
+    } else if (num_routes <= 128) {
+      moe_c::fast_bitonic_moe_align_ck_packed_kernel<128><<<1, 128, 0, stream>>>(
+          topk_ids.data_ptr<int32_t>(), sorted_token_ids.data_ptr<int32_t>(),
+          experts_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(block_size),
+          num_routes, topk, num_tokens);
+    } else {
+      moe_c::fast_bitonic_moe_align_ck_packed_kernel<256><<<1, 256, 0, stream>>>(
+          topk_ids.data_ptr<int32_t>(), sorted_token_ids.data_ptr<int32_t>(),
+          experts_ids.data_ptr<int32_t>(), num_tokens_post_pad.data_ptr<int32_t>(),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(block_size),
+          num_routes, topk, num_tokens);
+    }
+    return;
+  }
+
+  moe_c_moe_align_block_size(topk_ids, num_experts, block_size, sorted_token_ids,
+                             experts_ids, num_tokens_post_pad);
+  const int32_t num_slots = static_cast<int32_t>(sorted_token_ids.numel());
+  const int threads = 256;
+  const int blocks = (num_slots + threads - 1) / threads;
+  moe_c::pack_ck_routes_inplace_kernel<<<blocks, threads, 0, stream>>>(
+      sorted_token_ids.data_ptr<int32_t>(), num_slots, topk);
+}
+
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                                                                \
   int d = input.size(-1) / 2;                                                                                           \
   int64_t num_tokens = input.numel() / input.size(-1);                                                                  \

@@ -5,11 +5,11 @@
     },
     "2": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 303
+        "MODE": 309
     },
     "4": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 303
+        "MODE": 309
     },
     "7": {
         "BLOCK_SIZE_M": 16,
@@ -21,7 +21,7 @@
     },
     "10": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 309
+        "MODE": 303
     },
     "13": {
         "BLOCK_SIZE_M": 16,
@@ -29,7 +29,7 @@
     },
     "16": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 310
+        "MODE": 303
     },
     "18": {
         "BLOCK_SIZE_M": 16,
@@ -41,33 +41,37 @@
     },
     "22": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 310
+        "MODE": 309
     },
     "32": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 311
+        "MODE": 310
     },
     "64": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 311
+        "MODE": 316
     },
     "128": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 311
+        "MODE": 316
     },
     "256": {
         "BLOCK_SIZE_M": 16,
-        "MODE": 10
+        "MODE": 316
     },
     "512": {
         "BLOCK_SIZE_M": 16,
         "MODE": 10
     },
     "700": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 10
+    },
+    "1024": {
         "BLOCK_SIZE_M": 32,
         "MODE": 14
     },
-    "1024": {
+    "1536": {
         "BLOCK_SIZE_M": 32,
         "MODE": 14
     },
@@ -79,13 +83,17 @@
         "BLOCK_SIZE_M": 64,
         "MODE": 40
     },
+    "3072": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 40
+    },
     "4000": {
         "BLOCK_SIZE_M": 64,
-        "MODE": 206
+        "MODE": 40
     },
     "4096": {
         "BLOCK_SIZE_M": 64,
-        "MODE": 206
+        "MODE": 40
     },
     "5794": {
         "BLOCK_SIZE_M": 64,
@@ -112,6 +120,14 @@
         "MODE": 206
     },
     "16384": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 206
+    },
+    "21239": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 206
+    },
+    "32768": {
         "BLOCK_SIZE_M": 64,
         "MODE": 206
     }

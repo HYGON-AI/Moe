@@ -67,10 +67,16 @@ namespace at
             uint32_t expert_num;
         };
 
-        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int splitk, typename T>
+        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int splitk, typename T, bool USE_BPERMUTE = false>
         void kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP(const GemmParams3<T> &params)
         {
-            launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, splitk, T>(params);
+            launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, splitk, T, USE_BPERMUTE>(params);
+        }
+
+        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N_HALF, int BLOCK_SIZE_K, int WARP_M, int WARP_N_HALF, int WARP_K, typename T, bool USE_BPERMUTE = false>
+        void kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU(const GemmParams3<T> &params)
+        {
+            launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU<BLOCK_SIZE_M, BLOCK_SIZE_N_HALF, BLOCK_SIZE_K, WARP_M, WARP_N_HALF, WARP_K, T, USE_BPERMUTE>(params);
         }
 
         template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int splitk, int N_LOOP, int STATIC_K, int STATIC_N, int STATIC_OUTPUT_N, int STATIC_LOOP_K, int CACHE_MODE, bool FUSE_NTILE2, typename T>
@@ -79,10 +85,10 @@ namespace at
             launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_TOPK1_NLOOP<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, splitk, N_LOOP, STATIC_K, STATIC_N, STATIC_OUTPUT_N, STATIC_LOOP_K, CACHE_MODE, FUSE_NTILE2, T>(params);
         }
 
-        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T>
+        template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T, bool USE_BPERMUTE = false>
         void kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN(const GemmParams3<T> &params)
         {
-            launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, T>(params);
+            launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, T, USE_BPERMUTE>(params);
         }
 
         template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T>
@@ -126,6 +132,9 @@ namespace at
                 {313, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<16, 64, 128, 16, 16, 32, 1, T>},
                 {314, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<16, 128, 32, 16, 16, 16, 1, T>},
                 {315, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<16, 64, 64, 16, 16, 16, 1, T>},
+                {317, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<16, 64, 256, 16, 32, 32, 1, T, true>},
+                {320, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU<16, 32, 128, 16, 16, 32, T, false>},
+                {321, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU<16, 32, 256, 16, 16, 32, T, false>},
                 {421, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_TOPK1_NLOOP<16, 64, 128, 16, 16, 32, 1, 1, 1232, 0, 0, 1248, 0, false, T>},
                 {367, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_TOPK1_NLOOP<16, 128, 32, 16, 16, 32, 1, 2, 1232, 0, 0, 1248, 3, true, T>},
                 {369, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_TOPK1_NLOOP<16, 128, 32, 16, 16, 32, 1, 1, 1280, 0, 0, 1280, 3, false, T>},
@@ -155,6 +164,7 @@ namespace at
                 {313, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<16, 64, 128, 16, 16, 32, T>},
                 {314, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<16, 128, 32, 16, 16, 16, T>},
                 {315, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<16, 64, 64, 16, 16, 16, T>},
+                {316, &kernel_launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<16, 256, 32, 16, 16, 32, T, true>},
             };
         }
 

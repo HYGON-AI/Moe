@@ -44,9 +44,10 @@ namespace at
         uint16_t WARP_M,
         uint16_t WARP_N,
         uint16_t WARP_K,
-        bool mul_topk_weight>
+        bool mul_topk_weight,
+        bool USE_BPERMUTE = false>
     __attribute__((hcu_co_issue_vgpr_size(256)))
-    __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NN_DECODE_UP(
+    __global__ void __launch_bounds__(WARP_NUM * 64) MOE_W16A16_MARLIN_HIP_NN_DECODE_UP(
         const Element *__restrict__ input,
         const Element *__restrict__ qweight,
         Element *__restrict__ output,
@@ -103,7 +104,7 @@ namespace at
       int warp_k_id = warp_id % warp_k_num;
       int warp_n_id = warp_id / warp_k_num;
 
-      if (bidy * BLOCK_SIZE_N * 16 + warp_n_id * 64 * 8 >= size_n)
+      if (bidy * BLOCK_SIZE_N * 16 + warp_n_id * (WARP_N / mfma_n) * 64 * 8 >= size_n)
         return;
       extern __shared__ uint8_t smem3[]; // 声明lds信息
       float *output_lds = (float *)&(smem3);
@@ -127,21 +128,71 @@ namespace at
       }
       if (warp_k_id == 0)
       {
-        using vec_bf16_2 = __attribute__((__vector_size__(2 * sizeof(uint16_t)))) uint16_t;
-        for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
+        const int real_n = size_n >> 4;
+        if constexpr (USE_BPERMUTE)
         {
-          int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
-          int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
-          for (int i = 0; i < 4; i++)
+          using vec_u32_4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+#pragma unroll
+          for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
           {
+            const int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
+            const int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
+            const bool valid = w16a16_ck_valid_up(sorted_token_id, size_m, top_k);
+            Element *row_ptr = g_output + static_cast<uint64_t>(token_index) * real_n + warp_n_id * WARP_N * 2;
+#pragma unroll
+            for (int n_tile = 0; n_tile < WARP_N / mfma_n; n_tile++)
+            {
+              vec_u32_4 out_vec;
+#pragma unroll
+              for (int r = 0; r < 4; r++)
+              {
+                const float v0 = (C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + 0])[r];
+                const float v1 = (C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + 1])[r];
+                const uint32_t packed =
+                    (static_cast<uint32_t>(w16_f32_to_f16<Element>(v1)) << 16) |
+                    static_cast<uint32_t>(w16_f32_to_f16<Element>(v0));
+                const uint32_t g0 = __builtin_amdgcn_ds_bpermute((row_id + 0) << 2, packed);
+                const uint32_t g1 = __builtin_amdgcn_ds_bpermute((row_id + 16) << 2, packed);
+                const uint32_t g2 = __builtin_amdgcn_ds_bpermute((row_id + 32) << 2, packed);
+                const uint32_t g3 = __builtin_amdgcn_ds_bpermute((row_id + 48) << 2, packed);
+                if (col_id == r)
+                {
+                  out_vec[0] = g0;
+                  out_vec[1] = g1;
+                  out_vec[2] = g2;
+                  out_vec[3] = g3;
+                }
+              }
+              const int col_off = n_tile * 32 + col_id * 8;
+              if (valid && (bidy * BLOCK_SIZE_N + warp_n_id * WARP_N * 2 + col_off < real_n))
+              {
+                *reinterpret_cast<vec_u32_4 *>(row_ptr + col_off) = out_vec;
+              }
+            }
+          }
+        }
+        else
+        {
+          using vec_bf16_2 = __attribute__((__vector_size__(2 * sizeof(uint16_t)))) uint16_t;
+          for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
+          {
+            int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
+            int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
             if (w16a16_ck_valid_up(sorted_token_id, size_m, top_k))
             {
-              vec_bf16_2 D;
-              for (int j = 0; j < 2; j++)
+#pragma unroll
+              for (int n_tile = 0; n_tile < WARP_N / mfma_n; n_tile++)
               {
-                (reinterpret_cast<uint16_t *>(&D))[j] = w16_f32_to_f16<Element>((C_reg[0][m_tile * 2 + j])[i]);
+                for (int i = 0; i < 4; i++)
+                {
+                  vec_bf16_2 D;
+                  for (int j = 0; j < 2; j++)
+                  {
+                    (reinterpret_cast<uint16_t *>(&D))[j] = w16_f32_to_f16<Element>((C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + j])[i]);
+                  }
+                  *reinterpret_cast<vec_bf16_2 *>(&g_output[static_cast<uint64_t>(token_index) * real_n + warp_n_id * WARP_N * 2 + n_tile * 32 + col_id * 2 + i * 8]) = D;
+                }
               }
-              *reinterpret_cast<vec_bf16_2 *>(&g_output[token_index * (size_n >> 4) + warp_n_id * WARP_N * 2 + col_id * 2 + i * 8]) = D;
             }
           }
         }
@@ -157,9 +208,10 @@ namespace at
         uint16_t WARP_M,
         uint16_t WARP_N,
         uint16_t WARP_K,
-        bool mul_topk_weight>
+        bool mul_topk_weight,
+        bool USE_BPERMUTE = false>
     __attribute__((hcu_co_issue_vgpr_size(256)))
-    __global__ void __launch_bounds__(1024) MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN(
+    __global__ void __launch_bounds__(WARP_NUM * 64) MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN(
         const Element *__restrict__ input,
         const Element *__restrict__ qweight,
         Element *__restrict__ output,
@@ -215,7 +267,7 @@ namespace at
 
       int warp_k_id = warp_id % warp_k_num;
       int warp_n_id = warp_id / warp_k_num;
-      if (bidy * BLOCK_SIZE_N * 16 + warp_n_id * 64 * 8 >= size_n)
+      if (bidy * BLOCK_SIZE_N * 16 + warp_n_id * (WARP_N / mfma_n) * 64 * 8 >= size_n)
         return;
       extern __shared__ uint8_t smem3[]; // 声明lds信息
       float *output_lds = (float *)&(smem3);
@@ -239,22 +291,73 @@ namespace at
       }
       if (warp_k_id == 0)
       {
-        using vec_bf16_2 = __attribute__((__vector_size__(2 * sizeof(uint16_t)))) unsigned short;
-        for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
+        const int real_n = size_n >> 4;
+        if constexpr (USE_BPERMUTE)
         {
-          int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
-          int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
-          if (w16a16_ck_valid_down(sorted_token_id, size_m, top_k))
+          using vec_u32_4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+#pragma unroll
+          for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
           {
-            float topk_weight_value = (topk_weights + token_index)[0];
-            for (int i = 0; i < 4; i++)
+            const int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
+            const int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
+            const bool valid = w16a16_ck_valid_down(sorted_token_id, size_m, top_k);
+            const float topk_weight_value = valid ? topk_weights[std::min(token_index, static_cast<int>(size_m - 1))] : 0.0f;
+            Element *row_ptr = g_output + static_cast<uint64_t>(token_index) * real_n + warp_n_id * WARP_N * 2;
+#pragma unroll
+            for (int n_tile = 0; n_tile < WARP_N / mfma_n; n_tile++)
             {
-              vec_bf16_2 D;
-              for (int j = 0; j < 2; j++)
+              vec_u32_4 out_vec;
+#pragma unroll
+              for (int r = 0; r < 4; r++)
               {
-                (reinterpret_cast<uint16_t *>(&D))[j] = w16_f32_to_f16<Element>((C_reg[0][m_tile * 2 + j])[i] * topk_weight_value);
+                const float v0 = (C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + 0])[r] * topk_weight_value;
+                const float v1 = (C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + 1])[r] * topk_weight_value;
+                const uint32_t packed =
+                    (static_cast<uint32_t>(w16_f32_to_f16<Element>(v1)) << 16) |
+                    static_cast<uint32_t>(w16_f32_to_f16<Element>(v0));
+                const uint32_t g0 = __builtin_amdgcn_ds_bpermute((row_id + 0) << 2, packed);
+                const uint32_t g1 = __builtin_amdgcn_ds_bpermute((row_id + 16) << 2, packed);
+                const uint32_t g2 = __builtin_amdgcn_ds_bpermute((row_id + 32) << 2, packed);
+                const uint32_t g3 = __builtin_amdgcn_ds_bpermute((row_id + 48) << 2, packed);
+                if (col_id == r)
+                {
+                  out_vec[0] = g0;
+                  out_vec[1] = g1;
+                  out_vec[2] = g2;
+                  out_vec[3] = g3;
+                }
               }
-              *reinterpret_cast<vec_bf16_2 *>(&g_output[token_index * (size_n >> 4) + warp_n_id * WARP_N * 2 + col_id * 2 + i * 8]) = D;
+              const int col_off = n_tile * 32 + col_id * 8;
+              if (valid && (bidy * BLOCK_SIZE_N + warp_n_id * WARP_N * 2 + col_off < real_n))
+              {
+                *reinterpret_cast<vec_u32_4 *>(row_ptr + col_off) = out_vec;
+              }
+            }
+          }
+        }
+        else
+        {
+          using vec_bf16_2 = __attribute__((__vector_size__(2 * sizeof(uint16_t)))) unsigned short;
+          for (int m_tile = 0; m_tile < WARP_M / mfma_m; m_tile++)
+          {
+            int sorted_token_id = sorted_token_ids_offset[std::min(bidx * BLOCK_SIZE_M + m_tile * mfma_m + row_id, int(sorted_token_lens - 1))];
+            int token_index = w16a16_ck_flat_id(sorted_token_id, top_k);
+            if (w16a16_ck_valid_down(sorted_token_id, size_m, top_k))
+            {
+              float topk_weight_value = (topk_weights + token_index)[0];
+#pragma unroll
+              for (int n_tile = 0; n_tile < WARP_N / mfma_n; n_tile++)
+              {
+                for (int i = 0; i < 4; i++)
+                {
+                  vec_bf16_2 D;
+                  for (int j = 0; j < 2; j++)
+                  {
+                    (reinterpret_cast<uint16_t *>(&D))[j] = w16_f32_to_f16<Element>((C_reg[0][(m_tile * (WARP_N / mfma_n) + n_tile) * 2 + j])[i] * topk_weight_value);
+                  }
+                  *reinterpret_cast<vec_bf16_2 *>(&g_output[static_cast<uint64_t>(token_index) * real_n + warp_n_id * WARP_N * 2 + n_tile * 32 + col_id * 2 + i * 8]) = D;
+                }
+              }
             }
           }
         }
@@ -588,7 +691,7 @@ namespace at
     }
 
     /****************************************marlin layout launch*************************************************/
-    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T>
+    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T, bool USE_BPERMUTE = false>
     void launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN(const GemmParams3<T> &params)
     {
 
@@ -605,11 +708,11 @@ namespace at
       gridDim.y = DIVIDE(params.size_n, 16 * BLOCK_SIZE_N);                                               // n方向
       gridDim.x = 1;                                                                                      // k方向
 
-      int lds_size = (kwarp - 1) * nwarp * 36 * 16 * 4;
+      constexpr int lds_size = (kwarp > 1) ? (kwarp - 1) * nwarp * (WARP_N / 16) * 33 * 16 * 4 : 0;
       const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
       MOE_W16A16_MARLIN_HIP_NN_DECODE_DOWN<T, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-                                           mul_topk_weight><<<gridDim, blockDim, lds_size, stream>>>(
+                                           mul_topk_weight, USE_BPERMUTE><<<gridDim, blockDim, lds_size, stream>>>(
           params.ptr_A,
           params.ptr_B0,
           params.ptr_C,
@@ -630,6 +733,374 @@ namespace at
       if (err != cudaSuccess)
       {
         printf("CUDA error in gemm1: %s\n", cudaGetErrorString(err));
+      }
+    }
+
+    // General fused GEMM1 + SiLU_and_Mul Decode kernel (works for any E, K, N_inter%32==0, M, topk, zero weight layout change)
+    template <
+        typename Element,
+        uint16_t WARP_NUM,
+        uint16_t BLOCK_SIZE_M,
+        uint16_t BLOCK_SIZE_N_HALF,
+        uint16_t BLOCK_SIZE_K,
+        uint16_t WARP_M,
+        uint16_t WARP_N_HALF,
+        uint16_t WARP_K,
+        bool USE_BPERMUTE = false>
+    __attribute__((hcu_co_issue_vgpr_size(256)))
+    __global__ void __launch_bounds__(WARP_NUM * 64) MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU(
+        const Element *__restrict__ input,
+        const Element *__restrict__ qweight,
+        Element *__restrict__ output,
+        const int32_t *__restrict__ sorted_token_ids,
+        const int32_t *__restrict__ expert_ids,
+        const int32_t *__restrict__ num_tokens_post_pad,
+        uint32_t size_m,
+        uint32_t size_n,
+        uint32_t size_k,
+        uint32_t size_kb,
+        uint32_t sorted_token_lens,
+        uint32_t top_k,
+        uint32_t delta,
+        uint32_t expert_num)
+    {
+      const int bidx = blockIdx.z;
+      const int bidy = blockIdx.y;
+
+      if (bidx * BLOCK_SIZE_M >= num_tokens_post_pad[0])
+        return;
+      if (!w16a16_ck_valid_up(sorted_token_ids[bidx * BLOCK_SIZE_M], size_m, top_k))
+        return;
+
+      const uint32_t delta_bidx = bidx / delta;
+      const int32_t expert_id = expert_ids[delta_bidx];
+      if (expert_id >= static_cast<int32_t>(expert_num) || expert_id < 0)
+        return;
+
+      constexpr int MFMA_M = 16;
+      constexpr int MFMA_N = 16;
+      constexpr int MFMA_K = 16;
+      constexpr int warp_n_num = BLOCK_SIZE_N_HALF / (WARP_N_HALF * 2);
+      constexpr int warp_k_num = BLOCK_SIZE_K / WARP_K;
+      constexpr int NT = WARP_N_HALF / MFMA_N;
+      constexpr int MT = WARP_M / MFMA_M;
+      constexpr int B_stride_k = WARP_K / 16;
+
+      const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+      const int lane_id = threadIdx.x & 63;
+      const int row_id = lane_id & 15;
+      const int col_id = lane_id >> 4;
+      const int warp_k_id = warp_id % warp_k_num;
+      const int warp_n_id = warp_id / warp_k_num;
+
+      const uint32_t half_size_n = size_n >> 1;
+      const uint32_t real_half_n = size_n >> 5;
+      if (bidy * BLOCK_SIZE_N_HALF * 16 + warp_n_id * NT * 512 >= half_size_n)
+        return;
+
+      const uint64_t expert_offset = static_cast<uint64_t>(size_n) * size_kb * expert_id;
+      const uint64_t gate_offset = expert_offset + static_cast<uint64_t>(bidy) * BLOCK_SIZE_N_HALF * 16;
+      const Element *g_qweight_gate = qweight + gate_offset;
+      const Element *g_qweight_up = g_qweight_gate + half_size_n;
+      Element *g_output = output + static_cast<uint64_t>(bidy) * BLOCK_SIZE_N_HALF;
+
+      f16_vec<WARP_K / 4, Element> A_reg[MT][2];
+      f16_vec<WARP_K / 2, Element> Bg_reg[NT][2];
+      f16_vec<WARP_K / 2, Element> Bu_reg[NT][2];
+      floatx4 Cg_reg[MT * NT * 2];
+      floatx4 Cu_reg[MT * NT * 2];
+#pragma unroll
+      for (int idx = 0; idx < MT * NT * 2; ++idx)
+      {
+        Cg_reg[idx] = {0.0f, 0.0f, 0.0f, 0.0f};
+        Cu_reg[idx] = {0.0f, 0.0f, 0.0f, 0.0f};
+      }
+
+      int g_row_A[MT];
+#pragma unroll
+      for (int m_tile = 0; m_tile < MT; ++m_tile)
+      {
+        int s_idx = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_tile * MFMA_M + row_id, int(sorted_token_lens - 1))];
+        g_row_A[m_tile] = w16a16_ck_token_clamped(s_idx, size_m) * size_k + warp_k_id * WARP_K + col_id * (WARP_K / 4);
+      }
+
+      int g_row_B[NT];
+#pragma unroll
+      for (int n_tile = 0; n_tile < NT; ++n_tile)
+      {
+        g_row_B[n_tile] = warp_k_id * B_stride_k * size_n + (warp_n_id * NT + n_tile) * 512 + row_id * 8 + (col_id & 1) * 256 + (col_id >> 1) * size_n;
+      }
+
+      auto load_stage = [&](int stage, int iter)
+      {
+        const int k_base_A = iter * warp_k_num * WARP_K;
+        const int k_base_B = iter * warp_k_num * B_stride_k * size_n;
+#pragma unroll
+        for (int m_tile = 0; m_tile < MT; ++m_tile)
+        {
+#pragma unroll
+          for (int k_tile = 0; k_tile < WARP_K / MFMA_K / 2; ++k_tile)
+          {
+            A_reg[m_tile][stage].floatx4_array[k_tile] =
+                *reinterpret_cast<const floatx4 *>(input + g_row_A[m_tile] + k_base_A + k_tile * 16);
+          }
+        }
+#pragma unroll
+        for (int n_tile = 0; n_tile < NT; ++n_tile)
+        {
+#pragma unroll
+          for (int k_tile = 0; k_tile < WARP_K / MFMA_K; ++k_tile)
+          {
+            const int off = k_base_B + g_row_B[n_tile] + k_tile * 128;
+            Bg_reg[n_tile][stage].floatx4_array[k_tile] = *reinterpret_cast<const floatx4 *>(g_qweight_gate + off);
+            Bu_reg[n_tile][stage].floatx4_array[k_tile] = *reinterpret_cast<const floatx4 *>(g_qweight_up + off);
+          }
+        }
+      };
+
+      auto compute_stage = [&](int stage)
+      {
+#pragma unroll
+        for (int m_tile = 0; m_tile < MT; ++m_tile)
+        {
+#pragma unroll
+          for (int n_tile = 0; n_tile < NT; ++n_tile)
+          {
+#pragma unroll
+            for (int k_tile = 0; k_tile < WARP_K / MFMA_K; ++k_tile)
+            {
+              const auto a_val = *reinterpret_cast<const typename w16_vec<Element, 4>::type *>(
+                  &A_reg[m_tile][stage].floatx2_f16_array[k_tile]);
+#pragma unroll
+              for (int np = 0; np < 2; ++np)
+              {
+                const int c_idx = (m_tile * NT + n_tile) * 2 + np;
+                Cg_reg[c_idx] = mmac<Element>(
+                    a_val,
+                    *reinterpret_cast<const typename w16_vec<Element, 4>::type *>(
+                        &Bg_reg[n_tile][stage].floatx2_f16_array[2 * k_tile + np]),
+                    Cg_reg[c_idx]);
+                Cu_reg[c_idx] = mmac<Element>(
+                    a_val,
+                    *reinterpret_cast<const typename w16_vec<Element, 4>::type *>(
+                        &Bu_reg[n_tile][stage].floatx2_f16_array[2 * k_tile + np]),
+                    Cu_reg[c_idx]);
+              }
+            }
+          }
+        }
+      };
+
+      const int itk = size_k / (warp_k_num * WARP_K);
+      if (itk > 0)
+      {
+        load_stage(0, 0);
+        int i = 1;
+        for (; i < itk; i += 2)
+        {
+          load_stage(1, i);
+          compute_stage(0);
+          if (i + 1 < itk)
+          {
+            load_stage(0, i + 1);
+          }
+          compute_stage(1);
+        }
+        if ((i - 1) < itk)
+        {
+          compute_stage(0);
+        }
+      }
+
+      const int k_block = warp_k_num * WARP_K;
+      if (size_k % k_block != 0)
+      {
+        if (itk * k_block + warp_k_id * WARP_K < static_cast<int>(size_k))
+        {
+          load_stage(0, itk);
+          compute_stage(0);
+        }
+      }
+
+      extern __shared__ float out_smemf[];
+      if constexpr (warp_k_num > 1)
+      {
+        constexpr int lineoffset = 33;
+        constexpr int slice_elems = (warp_k_num - 1) * warp_n_num * NT * lineoffset * 16;
+#pragma unroll
+        for (int m_tile = 0; m_tile < MT; ++m_tile)
+        {
+          if (warp_k_id > 0)
+          {
+#pragma unroll
+            for (int n_tile = 0; n_tile < NT; ++n_tile)
+            {
+              const int base = (warp_k_id - 1 + (warp_n_id * NT + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8;
+#pragma unroll
+              for (int np = 0; np < 2; ++np)
+              {
+                const int c_idx = (m_tile * NT + n_tile) * 2 + np;
+                *reinterpret_cast<floatx4 *>(out_smemf + base + np * 4) = Cg_reg[c_idx];
+                *reinterpret_cast<floatx4 *>(out_smemf + slice_elems + base + np * 4) = Cu_reg[c_idx];
+              }
+            }
+          }
+          __syncthreads();
+          if (warp_k_id == 0)
+          {
+#pragma unroll
+            for (int n_tile = 0; n_tile < NT; ++n_tile)
+            {
+#pragma unroll
+              for (int kt = 0; kt < warp_k_num - 1; ++kt)
+              {
+                const int base = (kt + (warp_n_id * NT + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8;
+#pragma unroll
+                for (int np = 0; np < 2; ++np)
+                {
+                  const int c_idx = (m_tile * NT + n_tile) * 2 + np;
+                  floatx4 tg = *reinterpret_cast<floatx4 *>(out_smemf + base + np * 4);
+                  floatx4 tu = *reinterpret_cast<floatx4 *>(out_smemf + slice_elems + base + np * 4);
+#pragma unroll
+                  for (int r = 0; r < 4; ++r)
+                  {
+                    Cg_reg[c_idx][r] += tg[r];
+                    Cu_reg[c_idx][r] += tu[r];
+                  }
+                }
+              }
+            }
+          }
+          if constexpr (WARP_M > MFMA_M)
+          {
+            __syncthreads();
+          }
+        }
+      }
+
+      if (warp_k_id == 0)
+      {
+        auto silu_mul = [](float g, float u) -> float
+        {
+          return (g / (1.0f + __expf(-g))) * u;
+        };
+        if constexpr (USE_BPERMUTE)
+        {
+          using vec_u32_4 = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+#pragma unroll
+          for (int m_tile = 0; m_tile < MT; ++m_tile)
+          {
+            const int s_id = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_tile * MFMA_M + row_id, int(sorted_token_lens - 1))];
+            const int token_index = w16a16_ck_flat_id(s_id, top_k);
+            const bool valid = w16a16_ck_valid_up(s_id, size_m, top_k);
+            Element *row_ptr = g_output + static_cast<uint64_t>(token_index) * real_half_n + warp_n_id * WARP_N_HALF * 2;
+#pragma unroll
+            for (int n_tile = 0; n_tile < NT; ++n_tile)
+            {
+              vec_u32_4 out_vec;
+#pragma unroll
+              for (int r = 0; r < 4; ++r)
+              {
+                const int c0 = (m_tile * NT + n_tile) * 2 + 0;
+                const int c1 = (m_tile * NT + n_tile) * 2 + 1;
+                const float v0 = silu_mul(Cg_reg[c0][r], Cu_reg[c0][r]);
+                const float v1 = silu_mul(Cg_reg[c1][r], Cu_reg[c1][r]);
+                const uint32_t packed =
+                    (static_cast<uint32_t>(w16_f32_to_f16<Element>(v1)) << 16) |
+                    static_cast<uint32_t>(w16_f32_to_f16<Element>(v0));
+                const uint32_t g0 = __builtin_amdgcn_ds_bpermute((row_id + 0) << 2, packed);
+                const uint32_t g1 = __builtin_amdgcn_ds_bpermute((row_id + 16) << 2, packed);
+                const uint32_t g2 = __builtin_amdgcn_ds_bpermute((row_id + 32) << 2, packed);
+                const uint32_t g3 = __builtin_amdgcn_ds_bpermute((row_id + 48) << 2, packed);
+                if (col_id == r)
+                {
+                  out_vec[0] = g0;
+                  out_vec[1] = g1;
+                  out_vec[2] = g2;
+                  out_vec[3] = g3;
+                }
+              }
+              const int col_off = n_tile * 32 + col_id * 8;
+              if (valid && (bidy * BLOCK_SIZE_N_HALF + warp_n_id * WARP_N_HALF * 2 + col_off < static_cast<int>(real_half_n)))
+              {
+                *reinterpret_cast<vec_u32_4 *>(row_ptr + col_off) = out_vec;
+              }
+            }
+          }
+        }
+        else
+        {
+          using vec_bf16_2 = __attribute__((__vector_size__(2 * sizeof(uint16_t)))) uint16_t;
+#pragma unroll
+          for (int m_tile = 0; m_tile < MT; ++m_tile)
+          {
+            const int s_id = sorted_token_ids[std::min(bidx * BLOCK_SIZE_M + m_tile * MFMA_M + row_id, int(sorted_token_lens - 1))];
+            const int token_index = w16a16_ck_flat_id(s_id, top_k);
+            if (w16a16_ck_valid_up(s_id, size_m, top_k))
+            {
+              Element *row_ptr = g_output + static_cast<uint64_t>(token_index) * real_half_n + warp_n_id * WARP_N_HALF * 2;
+#pragma unroll
+              for (int n_tile = 0; n_tile < NT; ++n_tile)
+              {
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                {
+                  vec_bf16_2 D;
+#pragma unroll
+                  for (int np = 0; np < 2; ++np)
+                  {
+                    const int c_idx = (m_tile * NT + n_tile) * 2 + np;
+                    const float val = silu_mul(Cg_reg[c_idx][r], Cu_reg[c_idx][r]);
+                    reinterpret_cast<uint16_t *>(&D)[np] = w16_f32_to_f16<Element>(val);
+                  }
+                  *reinterpret_cast<vec_bf16_2 *>(row_ptr + n_tile * 32 + col_id * 2 + r * 8) = D;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N_HALF, int BLOCK_SIZE_K, int WARP_M, int WARP_N_HALF, int WARP_K, typename T, bool USE_BPERMUTE = false>
+    void launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU(const GemmParams3<T> &params)
+    {
+      constexpr int kwarp = BLOCK_SIZE_K / WARP_K;
+      constexpr int nwarp = BLOCK_SIZE_N_HALF / (WARP_N_HALF * 2);
+      constexpr int WARP_NUM = kwarp * nwarp;
+
+      dim3 blockDim, gridDim;
+      blockDim.x = WARP_NUM * 64;
+      blockDim.y = 1;
+      blockDim.z = 1;
+
+      const uint32_t half_size_n = params.size_n >> 1;
+      gridDim.z = std::min(DIVIDE(params.sorted_token_lens, BLOCK_SIZE_M), params.size_m * params.top_k);
+      gridDim.y = DIV_ceil(half_size_n, 16 * BLOCK_SIZE_N_HALF);
+      gridDim.x = 1;
+
+      constexpr int lds_size = (kwarp > 1) ? 2 * (kwarp - 1) * nwarp * (WARP_N_HALF / 16) * 33 * 16 * 4 : 0;
+      const hipStream_t stream = at::cuda::getCurrentHIPStream();
+      MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_SILU<T, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N_HALF, BLOCK_SIZE_K, WARP_M, WARP_N_HALF, WARP_K, USE_BPERMUTE>
+          <<<gridDim, blockDim, lds_size, stream>>>(
+              params.ptr_A,
+              params.ptr_B0,
+              params.ptr_C,
+              params.sorted_token_ids,
+              params.expert_ids,
+              params.num_tokens_post_pad_ptr,
+              params.size_m,
+              params.size_n,
+              params.size_k,
+              params.size_kofb,
+              params.sorted_token_lens,
+              params.top_k,
+              params.delta,
+              params.expert_num);
+      auto err = cudaGetLastError();
+      if (err != cudaSuccess)
+      {
+        printf("CUDA error in gemm1 silu fused: %s\n", cudaGetErrorString(err));
       }
     }
 
@@ -846,7 +1317,7 @@ namespace at
       gridDim.y = n_blocks;
       gridDim.z = m_blocks;
 
-      constexpr int lds_size = 24576;
+      constexpr int lds_size = (kwarp > 1) ? (kwarp - 1) * nwarp * 33 * 16 * 4 : 0;
       const hipStream_t stream = at::cuda::getCurrentHIPStream();
       MOE_W16A16_MARLIN_HIP_NN_DECODE_UP_TOPK1_NLOOP<T, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
                                                      N_LOOP, STATIC_K, STATIC_N, STATIC_OUTPUT_N, STATIC_LOOP_K, CACHE_MODE, FUSE_NTILE2, mul_topk_weight><<<gridDim, blockDim, lds_size, stream>>>(
@@ -872,7 +1343,7 @@ namespace at
       }
     }
 
-    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int splitk, typename T>
+    template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int splitk, typename T, bool USE_BPERMUTE = false>
     void launch_MOE_W16A16_MARLIN_HIP_NN_DECODE_UP(const GemmParams3<T> &params)
     {
       constexpr int kwarp = BLOCK_SIZE_K / WARP_K;       // 1
@@ -889,10 +1360,10 @@ namespace at
       gridDim.y = DIV_ceil(params.size_n, 16 * BLOCK_SIZE_N);                                             // n方向
       gridDim.x = splitk;                                                                                 // k方向
 
-      constexpr int lds_size = 24576;
+      constexpr int lds_size = (kwarp > 1) ? (kwarp - 1) * nwarp * (WARP_N / 16) * 33 * 16 * 4 : 0;
       const hipStream_t stream = at::cuda::getCurrentHIPStream();
       MOE_W16A16_MARLIN_HIP_NN_DECODE_UP<T, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-                                         mul_topk_weight><<<gridDim, blockDim, lds_size, stream>>>(
+                                         mul_topk_weight, USE_BPERMUTE><<<gridDim, blockDim, lds_size, stream>>>(
           params.ptr_A,
           params.ptr_B0,
           params.ptr_C,
@@ -914,6 +1385,8 @@ namespace at
         printf("CUDA error in gemm1: %s\n", cudaGetErrorString(err));
       }
     }
+
+
     /****************************************nt layout launch*************************************************/
     template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T>
     void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_UP(const GemmParams3<T> &params)
@@ -960,6 +1433,8 @@ namespace at
         printf("CUDA error in gemm1: %s\n", cudaGetErrorString(err));
       }
     }
+
+
 
     template <int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, typename T>
     void launch_MOE_W16A16_MARLIN_HIP_NT_PREFILL_DOWN(const GemmParams3<T> &params)
@@ -1008,7 +1483,6 @@ namespace at
         printf("CUDA error in gemm1: %s\n", cudaGetErrorString(err));
       }
     }
-
 
 
 
