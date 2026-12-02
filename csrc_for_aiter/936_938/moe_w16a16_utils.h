@@ -333,7 +333,7 @@ namespace at
 #pragma unroll
             for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
             {
-                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + warp_n_id * 64 * 8 + lane_id * 8;
+                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * 512 + lane_id * 8;
             }
 
 #pragma unroll
@@ -479,7 +479,7 @@ namespace at
 #pragma unroll
                             for (int k = 0; k < 2; k++)
                             {
-                                *(floatx4 *)(out_smemf + n_tile * 16 + (warp_k_id - 1 + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
+                                *(floatx4 *)(out_smemf + (warp_k_id - 1 + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
                             }
                         }
                     }
@@ -497,7 +497,7 @@ namespace at
 #pragma unroll
                                 for (int k = 0; k < 2; k++)
                                 { // 4组数据按组迭代
-                                    floatx4 temp = *(floatx4 *)(out_smemf + n_tile * 16 + (k_tile + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
+                                    floatx4 temp = *(floatx4 *)(out_smemf + (k_tile + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
 #pragma unroll
                                     for (int i = 0; i < 4; i++)
                                     { // 组内迭代
@@ -571,7 +571,7 @@ namespace at
 #pragma unroll
             for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
             {
-                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + warp_n_id * 64 * 8 + lane_id * 8;
+                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * 512 + lane_id * 8;
             }
             if (itk != 0)
             {
@@ -765,7 +765,7 @@ namespace at
 #pragma unroll
                             for (int k = 0; k < 2; k++)
                             {
-                                *(floatx4 *)(out_smemf + n_tile * 16 + (warp_k_id - 1 + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
+                                *(floatx4 *)(out_smemf + (warp_k_id - 1 + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
                             }
                         }
                     }
@@ -783,7 +783,7 @@ namespace at
 #pragma unroll
                                 for (int k = 0; k < 2; k++)
                                 { // 4组数据按组迭代
-                                    floatx4 temp = *(floatx4 *)(out_smemf + n_tile * 16 + (k_tile + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
+                                    floatx4 temp = *(floatx4 *)(out_smemf + (k_tile + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
 #pragma unroll
                                     for (int i = 0; i < 4; i++)
                                     { // 组内迭代
@@ -911,7 +911,7 @@ namespace at
 #pragma unroll
             for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
             {
-                g_row_B[n_tile] = warp_k_id * B_stride_k * size_n_stride + warp_n_id * 64 * 8 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * size_n_stride;
+                g_row_B[n_tile] = warp_k_id * B_stride_k * size_n_stride + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * 512 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * size_n_stride;
             }
 
             int i = 0;
@@ -1062,8 +1062,7 @@ namespace at
 #define W16_KPACK2_LOAD_A(STAGE, I_VALUE)                                                                                                               \
     do                                                                                                                                                  \
     {                                                                                                                                                   \
-        const int k_offset = (I_VALUE) * warp_k_num * WARP_K + warp_k_id * WARP_K + col_id * WARP_K / 4 + k_tile * 16;                                  \
-        if (k_offset + WARP_K / 4 <= size_k)                                                                                                            \
+        if constexpr (STATIC_K == 0)                                                                                                                    \
         {                                                                                                                                               \
             if constexpr (use_buffer_load)                                                                                                              \
             {                                                                                                                                           \
@@ -1077,14 +1076,29 @@ namespace at
         }                                                                                                                                               \
         else                                                                                                                                            \
         {                                                                                                                                               \
-            W16_KPACK2_ZERO_REG(A_reg[m_tile][STAGE].floatx4_array[k_tile]);                                                                            \
+            const int k_offset = (I_VALUE) * warp_k_num * WARP_K + warp_k_id * WARP_K + col_id * WARP_K / 4 + k_tile * 16;                              \
+            if (k_offset + WARP_K / 4 <= size_k)                                                                                                        \
+            {                                                                                                                                           \
+                if constexpr (use_buffer_load)                                                                                                          \
+                {                                                                                                                                       \
+                    int load_offset = (g_row_A[m_tile] + (I_VALUE) * warp_k_num * WARP_K + k_tile * 16) * sizeof(Element);                              \
+                    W16_KPACK2_BUFFER_LOAD(input_ptr, A_reg[m_tile][STAGE].floatx4_f16_array[k_tile], load_offset);                                     \
+                }                                                                                                                                       \
+                else                                                                                                                                    \
+                {                                                                                                                                       \
+                    A_reg[m_tile][STAGE].floatx4_array[k_tile] = *(floatx4 *)(input_ptr + g_row_A[m_tile] + (I_VALUE) * warp_k_num * WARP_K + k_tile * 16); \
+                }                                                                                                                                       \
+            }                                                                                                                                           \
+            else                                                                                                                                        \
+            {                                                                                                                                           \
+                W16_KPACK2_ZERO_REG(A_reg[m_tile][STAGE].floatx4_array[k_tile]);                                                                        \
+            }                                                                                                                                           \
         }                                                                                                                                               \
     } while (0)
 #define W16_KPACK2_LOAD_B(STAGE, I_VALUE)                                                                                                                                       \
     do                                                                                                                                                                          \
     {                                                                                                                                                                           \
-        const int k_offset = (I_VALUE) * warp_k_num * WARP_K + warp_k_id * WARP_K + (col_id / 2) * MFMA_K;                                                                      \
-        if (k_offset + MFMA_K <= size_k)                                                                                                                                        \
+        if constexpr (STATIC_K == 0)                                                                                                                                            \
         {                                                                                                                                                                       \
             if constexpr (use_buffer_load)                                                                                                                                      \
             {                                                                                                                                                                   \
@@ -1098,7 +1112,23 @@ namespace at
         }                                                                                                                                                                       \
         else                                                                                                                                                                    \
         {                                                                                                                                                                       \
-            W16_KPACK2_ZERO_REG(B_reg[n_tile][STAGE].floatx4_array[k_tile]);                                                                                                    \
+            const int k_offset = (I_VALUE) * warp_k_num * WARP_K + warp_k_id * WARP_K + (col_id / 2) * MFMA_K;                                                                  \
+            if (k_offset + MFMA_K <= size_k)                                                                                                                                    \
+            {                                                                                                                                                                   \
+                if constexpr (use_buffer_load)                                                                                                                                  \
+                {                                                                                                                                                               \
+                    int load_offset = (((I_VALUE) * warp_k_num * B_stride_k) * size_n_stride + g_row_B[n_tile] + k_tile * 128) * sizeof(Element);                               \
+                    W16_KPACK2_BUFFER_LOAD(weight_ptr, B_reg[n_tile][STAGE].floatx4_f16_array[k_tile], load_offset);                                                            \
+                }                                                                                                                                                               \
+                else                                                                                                                                                            \
+                {                                                                                                                                                               \
+                    B_reg[n_tile][STAGE].floatx4_array[k_tile] = *(floatx4 *)(weight_ptr + ((I_VALUE) * warp_k_num * B_stride_k) * size_n_stride + g_row_B[n_tile] + k_tile * 128); \
+                }                                                                                                                                                               \
+            }                                                                                                                                                                   \
+            else                                                                                                                                                                \
+            {                                                                                                                                                                   \
+                W16_KPACK2_ZERO_REG(B_reg[n_tile][STAGE].floatx4_array[k_tile]);                                                                                                \
+            }                                                                                                                                                                   \
         }                                                                                                                                                                       \
     } while (0)
 #pragma unroll
@@ -1111,7 +1141,7 @@ namespace at
 #pragma unroll
             for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
             {
-                g_row_B[n_tile] = warp_k_id * B_stride_k * size_n_stride + warp_n_id * 64 * 8 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * size_n_stride;
+                g_row_B[n_tile] = warp_k_id * B_stride_k * size_n_stride + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * 512 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * size_n_stride;
             }
 
 #pragma unroll
@@ -1226,7 +1256,7 @@ namespace at
                     }
                 }
             }
-            if ((i - 1) < itk)
+            if ((i - 1) < itk && itk > 0)
             {
                 if constexpr (use_buffer_load)
                 {
@@ -1253,6 +1283,58 @@ namespace at
                     }
                 }
             }
+            if constexpr (STATIC_K == 0)
+            {
+                const int k_block = warp_k_num * WARP_K;
+                if (size_k % k_block != 0)
+                {
+                    if (itk * k_block + warp_k_id * WARP_K < size_k)
+                    {
+#pragma unroll
+                        for (int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++)
+                        {
+#pragma unroll
+                            for (int k_tile = 0; k_tile < WARP_K / MFMA_K / 2; k_tile++)
+                            {
+                                W16_KPACK2_LOAD_A(0, itk);
+                            }
+                        }
+#pragma unroll
+                        for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
+                        {
+#pragma unroll
+                            for (int k_tile = 0; k_tile < WARP_K / MFMA_K; k_tile++)
+                            {
+                                W16_KPACK2_LOAD_B(0, itk);
+                            }
+                        }
+                        if constexpr (use_buffer_load)
+                        {
+                            vmcnt(0);
+                        }
+#pragma unroll
+                        for (int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++)
+                        {
+#pragma unroll
+                            for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
+                            {
+#pragma unroll
+                                for (int k_tile = 0; k_tile < WARP_K / MFMA_K; k_tile++)
+                                {
+#pragma unroll
+                                    for (int N_PACKID = 0; N_PACKID < 2; N_PACKID++)
+                                    {
+                                        C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + N_PACKID] = mmac<Element>(
+                                            (*(typename w16_vec<Element, 4>::type *)&A_reg[m_tile][0].floatx2_f16_array[k_tile]),
+                                            (*(typename w16_vec<Element, 4>::type *)&B_reg[n_tile][0].floatx2_f16_array[2 * k_tile + N_PACKID]),
+                                            C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + N_PACKID]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 #undef W16_KPACK2_BUFFER_LOAD
 #undef W16_KPACK2_ZERO_REG
 #undef W16_KPACK2_LOAD_A
@@ -1273,7 +1355,7 @@ namespace at
 #pragma unroll
                             for (int k = 0; k < 2; k++)
                             {
-                                *(floatx4 *)(out_smemf + n_tile * 16 + (warp_k_id - 1 + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
+                                *(floatx4 *)(out_smemf + (warp_k_id - 1 + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
                             }
                         }
                     }
@@ -1291,7 +1373,7 @@ namespace at
 #pragma unroll
                                 for (int k = 0; k < 2; k++)
                                 { // 4组数据按组迭代
-                                    floatx4 temp = *(floatx4 *)(out_smemf + n_tile * 16 + (k_tile + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
+                                    floatx4 temp = *(floatx4 *)(out_smemf + (k_tile + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
 #pragma unroll
                                     for (int i = 0; i < 4; i++)
                                     { // 组内迭代
@@ -1301,7 +1383,10 @@ namespace at
                             }
                         }
                     }
-                    __syncthreads();
+                    if constexpr (WARP_M > MFMA_M)
+                    {
+                        __syncthreads();
+                    }
                 }
             }
         }
@@ -1363,7 +1448,7 @@ namespace at
 #pragma unroll
             for (int n_tile = 0; n_tile < WARP_N / MFMA_N; n_tile++)
             {
-                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + warp_n_id * 64 * 8 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * seqlen_B_stride;
+                g_row_B[n_tile] = warp_k_id * B_stride_k * seqlen_B_stride + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * 512 + row_id * 8 + (col_id % 2) * 256 + (col_id / 2) * seqlen_B_stride;
             }
             int itk = size_k / BLOCK_K;
             if (itk != 0)
@@ -1548,7 +1633,7 @@ namespace at
 
             if constexpr (warp_k_num > 1)
             {
-                constexpr int lineoffset = 36;
+                constexpr int lineoffset = 33;
 #pragma unroll
                 for (int m_tile = 0; m_tile < WARP_M / MFMA_M; m_tile++)
                 {
@@ -1560,7 +1645,7 @@ namespace at
 #pragma unroll
                             for (int k = 0; k < 2; k++)
                             {
-                                *(floatx4 *)(out_smemf + n_tile * 16 + (warp_k_id - 1 + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
+                                *(floatx4 *)(out_smemf + (warp_k_id - 1 + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4) = C_reg[0][(m_tile * (WARP_N / MFMA_N) + n_tile) * 2 + k];
                             }
                         }
                     }
@@ -1578,7 +1663,7 @@ namespace at
 #pragma unroll
                                 for (int k = 0; k < 2; k++)
                                 { // 4组数据按组迭代
-                                    floatx4 temp = *(floatx4 *)(out_smemf + n_tile * 16 + (k_tile + warp_n_id * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
+                                    floatx4 temp = *(floatx4 *)(out_smemf + (k_tile + (warp_n_id * (WARP_N / MFMA_N) + n_tile) * (warp_k_num - 1)) * lineoffset * 16 + row_id * lineoffset + col_id * 8 + k * 4);
 #pragma unroll
                                     for (int i = 0; i < 4; i++)
                                     { // 组内迭代
@@ -1588,7 +1673,10 @@ namespace at
                             }
                         }
                     }
-                    __syncthreads();
+                    if constexpr (WARP_M > MFMA_M)
+                    {
+                        __syncthreads();
+                    }
                 }
             }
         }

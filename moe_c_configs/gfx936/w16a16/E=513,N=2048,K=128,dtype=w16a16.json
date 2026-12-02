@@ -1,0 +1,134 @@
+{
+    "1": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 189
+    },
+    "2": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 188
+    },
+    "4": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 303
+    },
+    "7": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 303
+    },
+    "8": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "10": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "13": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 312
+    },
+    "16": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 312
+    },
+    "18": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "20": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "22": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "32": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 314
+    },
+    "64": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 12
+    },
+    "128": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 12
+    },
+    "256": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 12
+    },
+    "512": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 11
+    },
+    "700": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 11
+    },
+    "1024": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 10
+    },
+    "1536": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 10
+    },
+    "2000": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 10
+    },
+    "2048": {
+        "BLOCK_SIZE_M": 16,
+        "MODE": 10
+    },
+    "3072": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 14
+    },
+    "4000": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 14
+    },
+    "4096": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 14
+    },
+    "5794": {
+        "BLOCK_SIZE_M": 32,
+        "MODE": 14
+    },
+    "5800": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 114
+    },
+    "8192": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "9603": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "12000": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "12332": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "16384": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "21239": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 17
+    },
+    "32768": {
+        "BLOCK_SIZE_M": 64,
+        "MODE": 114
+    }
+}
