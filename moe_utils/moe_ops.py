@@ -92,6 +92,25 @@ def silu_and_mul(
     _call_moe_wna16_op("silu_and_mul", out, input, rows_per_block, vec_size)
 
 
+def silu_and_mul_quant_fp8(
+    out_fp8: torch.Tensor,
+    out_scale: torch.Tensor,
+    input: torch.Tensor,
+    topk_ids: Optional[torch.Tensor] = None,
+    expert_mask: Optional[torch.Tensor] = None,
+    num_experts: int = 0,
+) -> None:
+    _call_moe_wna16_op(
+        "silu_and_mul_quant_fp8",
+        out_fp8,
+        out_scale,
+        input,
+        topk_ids,
+        expert_mask,
+        num_experts,
+    )
+
+
 def topk_softmax(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -220,6 +239,7 @@ def moe_c_sgl_moe_align_block_size_dual(
 moe_c_moe_sum = moe_sum
 moe_c_moe_sum_opt_v2 = moe_sum_opt_v2
 moe_c_silu_and_mul = silu_and_mul
+moe_c_silu_and_mul_quant_fp8 = silu_and_mul_quant_fp8
 
 
 def moe_c_moe_w8a16_gemm_block_wise(*args):

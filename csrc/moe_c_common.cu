@@ -8,6 +8,7 @@
 #include "moe_align_dual_kernels.h"
 #include "moe_sum_kernels_opt_v2.h"
 #include "silu_mul_kernels.h"
+#include "silu_mul_quant_fp8.h"
 #include "topk_softmax_kernel.h"
 #include "moe_c_quant.cu"
 #if MOE_C_ENABLE_NATIVE_CK
@@ -21,6 +22,17 @@ void moe_c_silu_and_mul(torch::Tensor& out,
                         int64_t vec_size = 2) {
   moe_c::silu_and_mul(
       out, input, static_cast<int>(rows_per_block), static_cast<int>(vec_size));
+}
+
+void moe_c_silu_and_mul_quant_fp8(
+    torch::Tensor& out_fp8,
+    torch::Tensor& out_scale,
+    torch::Tensor& input,
+    c10::optional<torch::Tensor> topk_ids = c10::nullopt,
+    c10::optional<torch::Tensor> expert_mask = c10::nullopt,
+    int64_t num_experts = 0) {
+  moe_c::silu_and_mul_quant_fp8(
+      out_fp8, out_scale, input, topk_ids, expert_mask, num_experts);
 }
 
 TORCH_LIBRARY_FRAGMENT(moe_wna16, m) {
@@ -70,6 +82,13 @@ TORCH_LIBRARY_FRAGMENT(moe_wna16, m) {
       "silu_and_mul("
       "Tensor out, Tensor input, int rows_per_block=1, int vec_size=2) -> ()");
   m.impl("silu_and_mul", torch::kCUDA, &moe_c_silu_and_mul);
+
+  m.def(
+      "silu_and_mul_quant_fp8("
+      "Tensor out_fp8, Tensor out_scale, Tensor input, "
+      "Tensor? topk_ids=None, Tensor? expert_mask=None, "
+      "int num_experts=0) -> ()");
+  m.impl("silu_and_mul_quant_fp8", torch::kCUDA, &moe_c_silu_and_mul_quant_fp8);
 
   m.def(
       "dynamic_per_token_scaled_quant("
