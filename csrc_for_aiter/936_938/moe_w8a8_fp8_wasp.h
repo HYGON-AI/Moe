@@ -149,7 +149,7 @@ __device__ __forceinline__ constexpr int ceil_div(int a, int b) {
 }
 
 // ============================================================================
-// 3. Hardware Sync & Low-Level DCU ISA Primitives (gfx938 / gfx92a / gfx936)
+// 3. Sync & Low-Level ISA Primitives (gfx938 / gfx92a / gfx936)
 // ============================================================================
 
 __device__ __forceinline__ void sync_all_waves() {
@@ -235,7 +235,7 @@ __device__ __forceinline__ u16x2_t pack_f32x2_to_out(const fp32x2_t& val) {
     }
 }
 
-// Construct a 128-bit HCU buffer descriptor (SRSRC).
+// Construct a 128-bit buffer descriptor (SRSRC).
 // Enables L1 cache swizzle when stride is a power-of-two / 128B-aligned.
 template<bool CacheSwizzle = true>
 __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(
@@ -248,7 +248,7 @@ __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(
     rsrc[3] = 0x00020000;
 
     if constexpr (CacheSwizzle) {
-        if (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0)) {
+        if (stride > 0 && (((stride & (stride - 1)) == 0) || ((stride & 127) == 0))) {
             uint32_t swz = (1u << 30) | (static_cast<uint32_t>(stride & 0x3fff) << 16);
             rsrc[1] |= static_cast<int32_t>(swz);
         }

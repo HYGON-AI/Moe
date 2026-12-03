@@ -179,7 +179,7 @@ __device__ __forceinline__ buffer_rsrc_t make_buffer_rsrc(const void* ptr, int s
     r[2] = (int32_t)size_bytes;
     r[3] = 0x00020000;
 
-    if (cache_swizzle_enable && (((stride ^ (stride - 1)) == 0) || ((stride & 128) == 0))) {
+    if (cache_swizzle_enable && stride > 0 && (((stride & (stride - 1)) == 0) || ((stride & 127) == 0))) {
         uint32_t val = 1u << 30;
         val |= (stride & 0x3fff) << 16;
         r[1] |= val;
