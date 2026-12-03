@@ -55,6 +55,7 @@ from .moe_ops import (
     moe_c_sgl_moe_align_block_size,
     moe_c_sgl_moe_align_block_size_dual,
     moe_c_silu_and_mul,
+    moe_c_silu_and_mul_quant_fp8,
     moe_c_situ_glu,
     moe_c_topk_softmax,
     moe_sorting_ck_ids_to_moe_c,
@@ -2510,7 +2511,10 @@ def invoke_fused_moe_kernel_marlin(A: torch.Tensor,
 
 def _mode_tiles(quant, stage, routing, family, bm, profile):
     up = stage == 1
-    if quant == "int8_w8a8" and family == 3:
+    if quant in ("int8_w8a8", "fp8_w8a8") and family == 3:
+        if quant == "fp8_w8a8" and bm == 64:
+            assert routing in (0, 1) and profile == 101
+            return 256
         assert routing in (0, 1) and bm in (128, 256) and profile in (101, 102)
         return 256
     if quant == "int8_w4a8":
@@ -2588,7 +2592,7 @@ def validate_channelwise_reduce_k(quant, mode, reduce_k, is_bottom, out_n=None):
                              if family == 0 else
                              (192,) if family == 3 else
                              (128, 192, 256, 384, 512, 640, 768, 1024, 1536, 2048, 3072))
-    elif quant == "int8_w8a8" and family == 3:
+    elif quant in ("int8_w8a8", "fp8_w8a8") and family == 3:
         pass  # WASP accepts any reduction K aligned to BK=128.
     elif family == 0:
         if up:
@@ -4300,9 +4304,23 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         (M, topk_ids.shape[1], w2.shape[1]))
 
     # This needs separate memory since it's used concurrently with cache1
+    use_fused_silu_quant_fp8 = (
+        use_fp8_w8a8
+        and block_shape is None
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and a2_scale is None
+    )
+    intermediate_cache2_dtype = torch.float8_e4m3fn if use_fused_silu_quant_fp8 else compute_dtype
     intermediate_cache2 = torch.empty((M * top_k_num, N // 2),
                                       device=hidden_states.device,
-                                      dtype=compute_dtype)
+                                      dtype=intermediate_cache2_dtype)
+    fused_a2_scale = (
+        torch.empty((M * top_k_num, 1), device=hidden_states.device, dtype=torch.float32)
+        if use_fused_silu_quant_fp8 else None
+    )
 
     compute_type = _torch_dtype_to_triton(compute_dtype)
 
@@ -4345,6 +4363,8 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
             intermediate_cache1 = intermediate_cache1[:tokens_in_chunk]
             intermediate_cache2 = intermediate_cache2[:tokens_in_chunk *
                                                       topk_ids.shape[1]]
+            if fused_a2_scale is not None:
+                fused_a2_scale = fused_a2_scale[:tokens_in_chunk * topk_ids.shape[1]]
             intermediate_cache3 = intermediate_cache3[:tokens_in_chunk]
 
         if use_w16a16 and w16a16_config is not None:
@@ -4521,6 +4541,13 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
 
         if fuse_silu:
                 pass  # GEMM1 already wrote silu(gate) * up into intermediate_cache2
+        elif use_fused_silu_quant_fp8:
+                moe_c_silu_and_mul_quant_fp8(
+                    intermediate_cache2,
+                    fused_a2_scale.view(-1),
+                    intermediate_cache1.view(-1, N),
+                )
+                curr_a2_scale = fused_a2_scale
         elif activation == "silu" and is_gated and gemm1_alpha is None:
                 moe_c_silu_and_mul(
                     intermediate_cache2,

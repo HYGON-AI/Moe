@@ -13,6 +13,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "moe_channel_mode.h"
 #include "moe_wna16_utils.h"
 #include "moe_w8a16_block_wise.h"
 #include "moe_w8a16_awq.h"
@@ -345,10 +346,15 @@ static void moe_marlin_w8a8_dispatch_gemm_stages(
         tensorwise_scale,
         real_size_k);
 
-    if constexpr (std::is_same_v<ElemT, int8_t>) {
-      if (moe_channel_mode_family(mode) == 3) {
+    if (moe_channel_mode_family(mode) == 3) {
+      if constexpr (std::is_same_v<ElemT, int8_t>) {
         auto it = kernel_maps_gemm1_wasp<OutT>.find(mode);
-        TORCH_CHECK(it != kernel_maps_gemm1_wasp<OutT>.end(), "invalid W8A8 WASP mode: ", mode);
+        TORCH_CHECK(it != kernel_maps_gemm1_wasp<OutT>.end(), "invalid W8A8 INT8 WASP mode: ", mode);
+        it->second(params_in);
+        return;
+      } else if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
+        auto it = kernel_maps_gemm1_wasp_fp8<OutT>.find(mode);
+        TORCH_CHECK(it != kernel_maps_gemm1_wasp_fp8<OutT>.end(), "invalid W8A8 FP8 WASP mode: ", mode);
         it->second(params_in);
         return;
       }
@@ -417,10 +423,15 @@ static void moe_marlin_w8a8_dispatch_gemm_stages(
         tensorwise_scale,
         real_size_k);
 
-    if constexpr (std::is_same_v<ElemT, int8_t>) {
-      if (moe_channel_mode_family(mode) == 3) {
+    if (moe_channel_mode_family(mode) == 3) {
+      if constexpr (std::is_same_v<ElemT, int8_t>) {
         auto it = kernel_maps_gemm2_wasp<OutT>.find(mode);
-        TORCH_CHECK(it != kernel_maps_gemm2_wasp<OutT>.end(), "invalid W8A8 WASP mode: ", mode);
+        TORCH_CHECK(it != kernel_maps_gemm2_wasp<OutT>.end(), "invalid W8A8 INT8 WASP mode: ", mode);
+        it->second(params_in);
+        return;
+      } else if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
+        auto it = kernel_maps_gemm2_wasp_fp8<OutT>.find(mode);
+        TORCH_CHECK(it != kernel_maps_gemm2_wasp_fp8<OutT>.end(), "invalid W8A8 FP8 WASP mode: ", mode);
         it->second(params_in);
         return;
       }
