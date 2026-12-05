@@ -32,6 +32,9 @@ def build_case(m: int, args, dtype: torch.dtype):
 
     data = ref.prepare_w4a16_inputs(m, k, n, e, topk, gs, args.has_zp, dtype,
                                     ref.MoeSolutionType.MOE_C, cfg)
+    if cfg.need_shuffle:
+        data["w1_qweight"], data["w2_qweight"] = ref.aiter_moe_shfl_weight(
+            data["w1_qweight"], data["w2_qweight"], cfg)
     if cfg.need_shuffle_scale:
         data["w1_scales"], data["w2_scales"] = ref.aiter_moe_shfl_scale(
             data["w1_scales"], data["w2_scales"], cfg)

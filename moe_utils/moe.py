@@ -568,7 +568,7 @@ def get_aiter_moe_config(
             return True, AiterMoeConfig(
                 quant_type=quant_type,
                 solution_type=spec_sol_type,
-                need_shuffle=((spec_sol_type == MoeSolutionType.MOE_C and (quant_type not in (MoeQuantType.W4A16, MoeQuantType.WFP4A16))) or (spec_sol_type == MoeSolutionType.ASM and bool(config.get("USE_SHUFFLE", use_shuffle)))),
+                need_shuffle=((spec_sol_type == MoeSolutionType.MOE_C and (quant_type != MoeQuantType.WFP4A16)) or (spec_sol_type == MoeSolutionType.ASM and bool(config.get("USE_SHUFFLE", use_shuffle)))),
                 need_shuffle_scale=(spec_sol_type == MoeSolutionType.MOE_C
                                     and quant_type in (MoeQuantType.W4A16, MoeQuantType.WFP4A16)
                                     and config.get("GROUP_SIZE") != 128),
@@ -647,7 +647,7 @@ def get_aiter_moe_config(
             return True, AiterMoeConfig(
                 quant_type=quant_type,
                 solution_type=solution_type,
-                need_shuffle=(((solution_type == MoeSolutionType.MOE_C) and (quant_type not in (MoeQuantType.W4A16, MoeQuantType.WFP4A16))) or (solution_type == MoeSolutionType.ASM and bool(config.get("USE_SHUFFLE", use_shuffle)))),
+                need_shuffle=(((solution_type == MoeSolutionType.MOE_C) and (quant_type != MoeQuantType.WFP4A16)) or (solution_type == MoeSolutionType.ASM and bool(config.get("USE_SHUFFLE", use_shuffle)))),
                 need_shuffle_scale=(solution_type == MoeSolutionType.MOE_C
                                     and quant_type in (MoeQuantType.W4A16, MoeQuantType.WFP4A16)
                                     and config.get("GROUP_SIZE") != 128),
@@ -996,8 +996,8 @@ def aiter_moe_shfl_weight(
             )
         elif quant_type == MoeQuantType.W4A16:
             return _apply_shfl(
-                lambda x: w4a16_marlin_weight_1(x).view(-1).view(torch.uint8).view(*x.shape),
-                lambda x: w4a16_marlin_weight_2(x).view(-1).view(torch.uint8).view(*x.shape),
+                lambda x: w4a16_marlin_weight_1(x).view(-1).view(x.dtype).view(*x.shape),
+                lambda x: w4a16_marlin_weight_2(x).view(-1).view(x.dtype).view(*x.shape),
             )
         elif quant_type == MoeQuantType.WFP4A16:
             return w1, w2

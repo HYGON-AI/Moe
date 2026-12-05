@@ -34,8 +34,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from moe_utils.channel_mode import mode
-from moe_utils.w4a16_modes import (BSTAT_FALLBACK_TILE, DECODE_BK, DECODE_K, W4A16_CSV_NAME, W4A16_GROUP_SIZE,
-                                   W4A16_MODE_SCHEMA, W4A16_MODES_BY_STAGE, W4A16_SPECS, resolve_template)
+from moe_utils.w4a16_modes import (DECODE_BK, W4A16_CSV_NAME, W4A16_GROUP_SIZE,
+                                   W4A16_MODE_SCHEMA, W4A16_MODES_BY_STAGE, W4A16_SPECS)
 from tune.hipc_runtime import CHECKOUT_ROOT, CONFIG_ROOT, IN_AITER, fused_moe, ops
 from tune.w4a16_tune_utils import W4A16_TOLERANCES, W4A16BenchRow, bench_candidate, make_inputs
 
@@ -163,29 +163,13 @@ class ModeDescriptor:
 class W4A16ModeDescriptor(ModeDescriptor):
     implementation: str = ""
     template: Optional[Dict[str, int]] = None
-    fp16_overrides: Optional[Dict[str, int]] = None
     unfused_mode: Optional[int] = None
     selection_notes: Tuple[str, ...] = ()
 
     def for_shape(self, shape: Shape) -> "W4A16ModeDescriptor":
-        out_n = shape.k if self.stage == 2 else 2 * shape.n
-        reduce_k = shape.n if self.stage == 2 else shape.k
-        implementation, params, notes = resolve_template(
-            self.implementation, self.template, self.fp16_overrides,
-            self.stage, shape.dtype, out_n, reduce_k,
-            output_rows=shape.m * shape.topk,
-        )
-        fields = _w4a16_launch_fields(self.stage, implementation, params)
-        return replace(self, implementation=implementation, template=params,
-                       fp16_overrides=None, selection_notes=tuple(notes), **fields)
+        return self
 
     def validate(self, shape: Shape) -> Optional[str]:
-        reduce_k = shape.k if self.stage == 1 else shape.n
-        if self.implementation == "legacy_decode" and shape.group_size == 128:
-            return "legacy decode requires group_size=32"
-        if (self.implementation == "legacy_decode" and self.template["st"] == 1
-                and reduce_k and reduce_k != 256 and reduce_k % (8 * self.template["bk"])):
-            return f"legacy single-stage decode cannot pack scales for reduce_k={reduce_k}"
         return super().validate(shape)
 
 
@@ -393,8 +377,7 @@ def _describe_mode(quant: str, cand: Candidate) -> ModeDescriptor:
         return W4A16ModeDescriptor(
             quant=quant, mode=cand.mode, stage=cand.stage, sorting=cand.sorting,
             family=cand.family, bm=cand.bm, implementation=spec.implementation,
-            template=spec.template, fp16_overrides=spec.fp16_overrides,
-            unfused_mode=unfused_mode,
+            template=spec.template, unfused_mode=unfused_mode,
             **_w4a16_launch_fields(cand.stage, spec.implementation, spec.template),
         )
     if quant in ("int8_w8a8", "fp8_w8a8") and cand.family == 3:
@@ -508,26 +491,22 @@ def _describe_mode(quant: str, cand: Candidate) -> ModeDescriptor:
 
 
 def _w4a16_launch_fields(stage: int, implementation: str, params: Dict[str, int]) -> Dict[str, Any]:
-    fields = dict(nloop=1, supports_n_tail=False, supported_reduce_k=(), k_step=256,
-                  bn=0, bk=128, wm=0, wn=0, wk=0, stages=2)
-    if implementation == "legacy_decode":
-        suffix = "first" if stage == 1 else "second"
-        fields.update(kernel=f"launch_moe_w4a16_{suffix}_stage_decode", stages=params["st"],
-                      k_step=2 * params["bk"] if params["st"] == 2 else params["bk"],
-                      # Keep a full output tile for these retune-only candidates.
-                      **{key: params[key] for key in ("bn", "bk", "wm", "wn", "wk")})
-        source = "moe_w4a16_opt.h"
-    elif implementation == "decode":
-        fields.update(kernel="launch_moe_w4a16_decode", wn=params["nn"] * 16,
-                      bn=params["wn"] * params["nn"] * 16, bk=DECODE_BK, wk=params.get("spw", 0) * DECODE_BK,
-                      supported_reduce_k=DECODE_K[stage], k_step=params["kw"] * DECODE_BK)
+    fields = dict(nloop=1, supports_n_tail=False, supported_reduce_k=(), k_step=128,
+                  bn=params["bn"], bk=params["bk"], wm=params["bm"], wn=32, wk=params["bk"], stages=2)
+    if implementation == "decode":
+        fields.update(kernel="launch_moe_w4a16_decode",
+                      k_step=params["kw"] * DECODE_BK,
+                      recommended_m_max=256)
         source = "moe_w4a16_decode.h"
+    elif implementation == "wasp":
+        fields.update(kernel="launch_moe_w4a16_wasp",
+                      k_step=128,
+                      recommended_m_min=64)
+        source = "moe_w4a16_wasp.h"
     else:
-        fields.update(kernel="launch_moe_w4a16_prefill", wn=params["nn"] * 16,
-                      bn=params["warps"] * params["nn"] * 16,
-                      nloop=params.get("nch", 1), stages=params.get("st", 2))
-        if implementation == "bstat":
-            fields.update(kernel="launch_moe_w4a16_g2_bstat", supported_reduce_k=(256,))
+        fields.update(kernel="launch_moe_w4a16_prefill",
+                      k_step=256,
+                      recommended_m_min=64)
         source = "moe_w4a16_prefill.h"
     return dict(fields, source=f"csrc_for_aiter/936_938/{source}")
 
@@ -537,7 +516,7 @@ DEFAULT_M = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 DIRECT_SEED = 0
 DIRECT_DTYPES = {"bf16": "torch.bfloat16", "fp16": "torch.float16"}
 PROFILES: Dict[str, QuantProfile] = {
-    "int4_w4a16": QuantProfile("int4_w4a16", ("int4_w4a16",), (1,), (0, 1), (), W4A16_MODES_BY_STAGE),
+    "int4_w4a16": QuantProfile("int4_w4a16", ("int4_w4a16",), (0, 1), (0, 1, 3), (), W4A16_MODES_BY_STAGE),
     "fp8_w8a8": QuantProfile("fp8_w8a8", ("fp8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_fp8_modes()),
     "int8_w8a8": QuantProfile("int8_w8a8", ("int8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_int8_modes()),
     "int8_w4a8": QuantProfile("int8_w4a8", ("int8_w4a8",), (1,), (0, 1, 2, 3), (201, 202, 203, 204), _w4a8_modes()),
@@ -1307,15 +1286,21 @@ def _best_bm_pairs(rows: List[DirectBenchRow], m: int) -> List[Dict[str, Any]]:
 
 
 def _best_w4a16_pair(rows: List[W4A16BenchRow], m: int) -> Optional[Dict[str, Any]]:
-    """Fastest passing GEMM1 and GEMM2, chosen independently: their BMs may differ because the
-    runtime aligns the routing once per distinct BM (dual align)."""
+    """Fastest passing GEMM1 and GEMM2 sharing the same routing/sorting mode; their BMs may differ
+    because the runtime aligns the routing once per distinct BM (dual align)."""
     passed = [r for r in rows if r.m == m and r.status == "ok"]
-    pair = _fastest_stage_pair(passed, lambda r: r.latency_us + (r.epilogue_us if r.stage == "gemm1" else 0))
-    if pair is None:
-        return None
-    g1, g2 = pair
-    return {"gemm1": asdict(g1), "gemm2": asdict(g2), "dual_routing": g1.bm != g2.bm,
-            "latency_us": g1.latency_us + g1.epilogue_us + g2.latency_us}
+    cost = lambda r: r.latency_us + (r.epilogue_us if r.stage == "gemm1" else 0)
+    best = None
+    for sorting in sorted({(r.mode // 1000000) % 10 for r in passed}):
+        pair = _fastest_stage_pair([r for r in passed if (r.mode // 1000000) % 10 == sorting], cost)
+        if pair is None:
+            continue
+        g1, g2 = pair
+        cand = {"gemm1": asdict(g1), "gemm2": asdict(g2), "dual_routing": g1.bm != g2.bm,
+                "latency_us": g1.latency_us + g1.epilogue_us + g2.latency_us}
+        if best is None or cand["latency_us"] < best["latency_us"]:
+            best = cand
+    return best
 
 
 def _w4a16_trial_settings(args, stages):
@@ -1375,12 +1360,11 @@ def _write_w4a16_results(args, shape, settings, rows, tag) -> int:
                "settings": settings,
                "objective": "gemm1_us (+ silu_and_mul_us if unfused) + gemm2_us; BMs may differ (dual align)",
                "m_results": {}}
-    new_rows = [row for row in rows if W4A16_SPECS[row.mode].implementation != "legacy_decode"]
     configs = {"gemm1": {}, "gemm2": {}}
     times = {}
     for m in args.m:
         best = _best_w4a16_pair(rows, m)
-        summary["m_results"][str(m)] = {"best": best, "best_without_legacy_decode": _best_w4a16_pair(new_rows, m)}
+        summary["m_results"][str(m)] = {"best": best}
         if best is None:
             print(f"M={m}: no passing GEMM1/GEMM2 candidate pair", flush=True)
             continue
@@ -1466,30 +1450,13 @@ def _list_modes(args: argparse.Namespace) -> int:
                 check.update(group_size=shape.group_size, effective_template=effective.template,
                              selection_notes=effective.selection_notes)
                 spec = W4A16_SPECS[desc.mode]
-                if effective.implementation == "decode":
-                    params = effective.template
-                    check["tile"].update(
-                        reduce_k=shape.k if spec.stage == 1 else shape.n,
-                        prefetch_depth=spec.template["pd"],
-                        effective_prefetch_depth=params["pd"] if "spw" in params else None,
-                        epilogue=("DownWeighted" if spec.stage == 2 else
-                                  "UpSilu" if params["silu"] else "Up"),
-                    )
-                elif effective.implementation == "prefill":
-                    tile = BSTAT_FALLBACK_TILE if spec.implementation == "bstat" else spec.prefill_tile
-                    if shape.dtype == "fp16" and spec.fp16_prefill_tile:
-                        tile = spec.fp16_prefill_tile
-                    check["prefill_tile"] = dict(
-                        bm=spec.bm, bn=tile.bn, bk=128, nloop=tile.nloop,
-                        effective_nloop=effective.template["nch"], pipeline=tile.pipeline,
-                        epilogue=("DownWeighted" if spec.stage == 2 else
-                                  "UpSilu" if effective.template["silu"] else "Up"),
-                    )
-                elif effective.implementation == "bstat":
-                    check["prefill_tile"] = dict(
-                        bm=desc.bm, bn=effective.template["warps"] * effective.template["nn"] * 16,
-                        bk=128, pipeline="ResidentB", epilogue="DownWeighted",
-                    )
+                epilogue = ("DownWeighted" if spec.stage == 2 else
+                            "UpSilu" if spec.template["silu"] else "Up")
+                check["tile"].update(
+                    reduce_k=shape.k if spec.stage == 1 else shape.n,
+                    implementation=spec.implementation,
+                    epilogue=epilogue,
+                )
             entry["shape_checks"].append(check)
         entries.append(entry)
     args.out_dir.mkdir(parents=True, exist_ok=True)

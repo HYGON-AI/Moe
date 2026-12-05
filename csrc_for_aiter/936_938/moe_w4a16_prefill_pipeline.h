@@ -19,7 +19,6 @@ enum class W4A16Pipeline {
     ResidentASwizzled,
     ResidentASwizzledRelaxed,
 };
-enum class W4A16Epilogue { Up, UpSilu, DownWeighted };
 
 namespace w4a16_prefill {
 
