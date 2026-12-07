@@ -15,9 +15,11 @@ torch::Tensor moe_c_w4a16_modes(int64_t stage) {
   if (stage == 1) {
     add(w4a16_gemm1_decode<half, 32>);
     add(w4a16_gemm1_prefill<half, 32>);
+    add(w4a16_gemm1_wasp<half, 32>);
   } else {
     add(w4a16_gemm2_decode<half, 32>);
     add(w4a16_gemm2_prefill<half, 32>);
+    add(w4a16_gemm2_wasp<half, 32>);
   }
   return torch::tensor(modes, torch::kInt64);
 }

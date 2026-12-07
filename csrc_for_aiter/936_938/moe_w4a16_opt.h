@@ -1,5 +1,9 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
+//
+// @deprecated Legacy W4A16 decode kernels (GEMM_NT_1STAGE / GEMM_NT_2STAGE).
+// Retained in source for historical reference only; excluded from compilation
+// and mode selection/tuning.
 
 
 

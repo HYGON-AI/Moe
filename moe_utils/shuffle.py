@@ -22,35 +22,26 @@ def w4a8_moe_layout_shuffle_gemm2(weight):
     return _w4a8_gemm2_weight_shuffle(weight)
 
 #w4a16
-def w4a16_marlin_weight_1(weight_input # [size_n, size_k// 2 ]
-                        ):
-    w1_qweight = weight_input
-    e,n,k=w1_qweight.shape
-    k = k * 2
-    w1_qweight_uint32 = w1_qweight.view(-1).view(torch.uint32)
-    new_shape = (e, n // 16, 16, k // 32, 4)  # uint32张量的形状
-    w1_qweight_uint32_reshaped = w1_qweight_uint32.view(new_shape)
-    w1_qweight_uint32_transposed = w1_qweight_uint32_reshaped.transpose(2, 3).contiguous()
-    new_shape = (e, n // 16, k // 128, 4, 16, 4)
-    w1_new_trans = w1_qweight_uint32_transposed.view(new_shape)
-    w1_qweight_shuffle = w1_new_trans.transpose(1, 2).contiguous()
+def _w4a16_marlin_weight_ntile(weight_input: torch.Tensor) -> torch.Tensor:
+    """Pack [E, N, K_packed] W4A16 weights into N-tile-major MMAC lane order:
+    [E, N // 16, K // 128, 4 (lk), 16 (lrow), 4 (u: uint32)].
+    """
+    e, n, k_packed = weight_input.shape
+    k = k_packed * weight_input.element_size() * 2  # 2 int4 values per byte
+    w_u32 = weight_input.contiguous().view(-1).view(torch.uint32)
+    return (
+        w_u32.view(e, n // 16, 16, k // 128, 4, 4)
+        .permute(0, 1, 3, 4, 2, 5)
+        .contiguous()
+    )
 
-    return w1_qweight_shuffle
 
-def w4a16_marlin_weight_2(weight_input # [size_n, size_k// 2 ]
-                        ):
-    w2_qweight = weight_input
-    e,k,n=w2_qweight.shape
-    n = n * 2
-    w2_qweight_uint32 = w2_qweight.view(-1).view(torch.uint32)
-    new_shape = (e, k // 16, 16, n // 32, 4)  # uint32张量的形状
-    w2_qweight_uint32_reshaped = w2_qweight_uint32.view(new_shape)
-    w2_qweight_uint32_transposed = w2_qweight_uint32_reshaped.transpose(2, 3).contiguous()
-    new_shape = (e, k // 16, n // 128, 4, 16, 4)
-    w2_new_trans = w2_qweight_uint32_transposed.view(new_shape)
-    w2_qweight_shuffle = w2_new_trans.transpose(1, 2).contiguous()
+def w4a16_marlin_weight_1(weight_input):  # [E, 2*N, K//2] (uint8) or [E, 2*N, K//8] (uint32/int32)
+    return _w4a16_marlin_weight_ntile(weight_input)
 
-    return w2_qweight_shuffle
+
+def w4a16_marlin_weight_2(weight_input):  # [E, K, N//2] (uint8) or [E, K, N//8] (uint32/int32)
+    return _w4a16_marlin_weight_ntile(weight_input)
 
 def w4a16_marlin_scale(scale :torch.Tensor):
     pmt_factor = 4
@@ -532,8 +523,8 @@ def moe_shfl_weight(w1, w2, moe_config, block_shape=None):
     if quant_type == "int8_w8a16":
         return apply(w8a16_marlin_weight_1, w8a16_marlin_weight_2)
     if quant_type == "w4a16":
-        return apply(lambda x: w4a16_marlin_weight_1(x).view(-1).view(torch.uint8).view(*x.shape),
-                     lambda x: w4a16_marlin_weight_2(x).view(-1).view(torch.uint8).view(*x.shape))
+        return apply(lambda x: w4a16_marlin_weight_1(x).view(-1).view(x.dtype).view(*x.shape),
+                     lambda x: w4a16_marlin_weight_2(x).view(-1).view(x.dtype).view(*x.shape))
     if quant_type == "fp4_w4a16":
         return w1, w2
     if quant_type == "w16a16":

@@ -14,8 +14,8 @@ from tune.tune_moe_hipc import (_append_w4a16_checkpoint, _best_w4a16_pair,
                                 _read_w4a16_checkpoint, _stage_descriptors, _supervise_w4a16)
 from tune.w4a16_tune_utils import W4A16BenchRow
 from tune.tune_moe_w4a8_perchannel import Shape as W4Shape, generate_candidates
-from moe_utils.w4a16_modes import W4A16_CSV_NAME, W4A16_CSV_QUANT, mode_specs, w4a16_unfused_mode
-from tune.gen_w4a16_mode_table import PIPELINES, TABLE, render, render_pipelines
+from moe_utils.w4a16_modes import (W4A16_CSV_NAME, W4A16_CSV_QUANT, mode_specs,
+                                   prune_w4a16_candidates_for_m, w4a16_unfused_mode)
 
 
 def shape(**changes):
@@ -27,27 +27,28 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
 
     def test_catalog_is_unique_and_fused_modes_have_exact_twins(self):
         specs = mode_specs()
-        ids = [mode(s.stage, 1, s.family, s.bm, s.profile) for s in specs]
-        self.assertEqual(len(specs), 80)
+        ids = [mode(s.stage, s.sorting, s.family, s.bm, s.profile) for s in specs]
+        self.assertEqual(len(specs), 32)
         self.assertEqual(list(self.profile.descriptors), sorted(ids))
-        self.assertEqual(sum(d.implementation == "legacy_decode" for d in self.profile.descriptors.values()), 27)
+        self.assertEqual(sum(d.implementation == "legacy_decode" for d in self.profile.descriptors.values()), 0)
         for desc in self.profile.descriptors.values():
             if desc.template.get("silu"):
                 twin = self.profile.descriptor(desc.unfused_mode)
-                self.assertEqual((twin.stage, twin.family, twin.bm), (1, desc.family, desc.bm))
+                self.assertEqual((twin.stage, twin.sorting, twin.family, twin.bm),
+                                 (1, desc.sorting, desc.family, desc.bm))
                 self.assertEqual(twin.template, dict(desc.template, silu=False))
 
-    def test_generated_table_and_runtime_fused_twins(self):
-        self.assertEqual(TABLE.read_text(), render())
-        self.assertEqual(PIPELINES.read_text(), render_pipelines())
-        self.assertIsNone(w4a16_unfused_mode(11103331))
-        self.assertEqual(w4a16_unfused_mode(11103431), 11103331)
-        self.assertEqual(w4a16_unfused_mode(11001218), 11001118)
+    def test_runtime_fused_twins(self):
+        self.assertIsNone(w4a16_unfused_mode(11104101))
+        self.assertEqual(w4a16_unfused_mode(11104201), 11104101)
+        self.assertEqual(w4a16_unfused_mode(11001201), 11001101)
+        self.assertEqual(w4a16_unfused_mode(10308201), 10308101)
+        self.assertEqual(w4a16_unfused_mode(11316201), 11316101)
 
     def test_csv_rejects_incompatible_quant_and_wrong_cu(self):
         from moe_utils.fused_moe_c import find_csv_config, rows_from_pair, write_config_csv
 
-        rows = rows_from_pair({1: {"MODE": 11008101}}, {1: {"MODE": 21001101}},
+        rows = rows_from_pair({1: {"MODE": 11108201}}, {1: {"MODE": 21001101}},
                               "gfx936", "int4_w4a16", 8, 256, 1024, 4, 72,
                               ["torch.float16"])
         with tempfile.TemporaryDirectory() as directory:
@@ -55,7 +56,7 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
             write_config_csv(path, rows)
             read = lambda cu: find_csv_config(directory, "gfx936", "int4_w4a16",
                                                8, 256, 1024, 4, cu, False, "torch.float16")
-            self.assertEqual(read(72), {1: {"MODE": 11008101, "BLOCK_SIZE_M": 128}})
+            self.assertEqual(read(72), {1: {"MODE": 11108201, "BLOCK_SIZE_M": 128}})
             self.assertIsNone(read(80))
             bad = path.read_text().replace(W4A16_CSV_QUANT, "int4_w4a16_legacy")
             path.write_text(bad)
@@ -68,7 +69,7 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
     def test_untuned_shape_uses_legal_modes(self):
         from moe_utils.fused_moe_c import _default_w4a16_config
 
-        for n, k in ((256, 1024), (512, 7168), (512, 2304)):
+        for n, k in ((256, 1024), (512, 7168), (512, 2304), (384, 1536)):
             for bottom in (False, True):
                 config = _default_w4a16_config(n, k, bottom)
                 descriptor = self.profile.descriptor(config["MODE"])
@@ -76,40 +77,32 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
                 self.assertIsNone(descriptor.validate(shape(n=n, k=k)))
         self.assertIsNone(_default_w4a16_config(256, 1152, False))
 
-    def test_legacy_single_stage_requires_complete_packed_scale_load(self):
-        desc = self.profile.descriptor(11008191)
-        self.assertIsNone(desc.validate(shape(k=256)))
-        self.assertIsNone(desc.validate(shape(k=1024)))
-        self.assertIsNotNone(desc.validate(shape(k=768)))
+    def test_generalized_decode_accepts_arbitrary_k(self):
+        desc = self.profile.descriptor(11001201)
+        for k in (256, 1024, 1536, 2048, 5120, 7168):
+            self.assertIsNone(desc.validate(shape(k=k)))
+        desc2 = self.profile.descriptor(21001101)
+        for n in (128, 256, 384, 512, 1536):
+            self.assertIsNone(desc2.validate(shape(n=n)))
 
-    def test_group_128_skips_legacy_decode_in_both_stages(self):
-        for stage, legacy, decode in ((1, 11008101, 11001112), (2, 21001101, 21001122)):
-            descriptors = _stage_descriptors(self.profile, stage, [legacy, decode])
-            self.assertIn(legacy, _valid_modes_for_shape(self.profile, shape(), stage, descriptors=descriptors))
-            self.assertEqual(
-                _valid_modes_for_shape(self.profile, shape(group_size=128), stage, descriptors=descriptors),
-                [decode],
-            )
-
-    def test_decode_depth_depends_on_reduction_k(self):
-        desc = self.profile.descriptor(11001218)
-        for k, depth in ((1024, 4), (2048, 8)):
-            workload = shape(k=k)
-            self.assertIsNone(desc.validate(workload))
-            self.assertEqual(desc.for_shape(workload).template["pd"], depth)
-        self.assertIsNotNone(desc.validate(shape(k=1536)))
+    def test_m_band_pruning(self):
+        g1 = [d.mode for d in _stage_descriptors(self.profile, 1)]
+        small = prune_w4a16_candidates_for_m(g1, 8)
+        self.assertTrue(all((m // 100000) % 10 == 0 for m in small))
+        large = prune_w4a16_candidates_for_m(g1, 4096)
+        self.assertTrue(all((m // 100000) % 10 in (1, 3) for m in large))
 
     def test_sweep_uses_profile_and_picks_different_bms(self):
-        self.assertEqual({d.family for d in _stage_descriptors(self.profile, 1)}, {0, 1})
-        self.assertEqual([d.mode for d in _stage_descriptors(self.profile, 1, [11001218])], [11001218])
+        self.assertEqual({d.family for d in _stage_descriptors(self.profile, 1)}, {0, 1, 3})
+        self.assertEqual([d.mode for d in _stage_descriptors(self.profile, 1, [11001201])], [11001201])
         with self.assertRaisesRegex(ValueError, "Unknown GEMM1"):
             _stage_descriptors(self.profile, 1, [21001101])
-        rows = [W4A16BenchRow(8, "gemm1", 11103331, 48, "ok", 2.0, epilogue_us=2.0),
-                W4A16BenchRow(8, "gemm1", 11001218, 16, "ok", 3.0),
-                W4A16BenchRow(8, "gemm2", 21102611, 32, "ok", 1.0),
+        rows = [W4A16BenchRow(8, "gemm1", 11104101, 64, "ok", 2.0, epilogue_us=2.0),
+                W4A16BenchRow(8, "gemm1", 11001201, 16, "ok", 3.0),
+                W4A16BenchRow(8, "gemm2", 21104101, 64, "ok", 1.0),
                 W4A16BenchRow(8, "gemm2", 21001101, 16, "mismatch")]
         best = _best_w4a16_pair(rows, 8)
-        self.assertEqual((best["gemm1"]["mode"], best["gemm2"]["mode"]), (11001218, 21102611))
+        self.assertEqual((best["gemm1"]["mode"], best["gemm2"]["mode"]), (11001201, 21104101))
         self.assertEqual(best["latency_us"], 4.0)
         self.assertTrue(best["dual_routing"])
 
@@ -118,9 +111,9 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
             checkpoint = Path(directory) / "sweep.jsonl"
             unrelated = Path(directory) / "other.inflight.json"
             unrelated.write_text("unrelated")
-            done = W4A16BenchRow(8, "gemm1", 11001218, 16, "ok", 3.0)
+            done = W4A16BenchRow(8, "gemm1", 11001201, 16, "ok", 3.0)
             _append_w4a16_checkpoint(checkpoint, done)
-            missing = dict(m=8, stage="gemm2", mode=21102611, bm=32)
+            missing = dict(m=8, stage="gemm2", mode=21104101, bm=64)
             calls = 0
 
             def worker(cmd):
@@ -129,7 +122,6 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 calls += 1
                 if calls == 1:
-                    # First exit occurs between journal append and marker removal.
                     fields = dict(m=done.m, stage=done.stage, mode=done.mode, bm=done.bm)
                 elif calls == 2:
                     fields = missing
@@ -141,35 +133,11 @@ class W4A16ModeDescriptorsTest(unittest.TestCase):
             with patch("tune.tune_moe_hipc.subprocess.call", side_effect=worker):
                 self.assertEqual(_supervise_w4a16(SimpleNamespace(fresh=False), []), 0)
             results = _read_w4a16_checkpoint(checkpoint)
-            self.assertEqual(results[(8, "gemm1", 11001218)], done)
-            self.assertEqual(results[(8, "gemm2", 21102611)].status, "crashed")
+            self.assertEqual(results[(8, "gemm1", 11001201)], done)
+            self.assertEqual(results[(8, "gemm2", 21104101)].status, "crashed")
             self.assertEqual(len(checkpoint.read_text().splitlines()), 2)
             self.assertEqual(unrelated.read_text(), "unrelated")
             self.assertEqual(calls, 3)
-
-    def test_prefill_checks_shape_after_dtype_and_launcher_fallbacks(self):
-        desc = self.profile.descriptor(21104522)
-        workload = shape(k=1024)
-        self.assertEqual(desc.for_shape(workload).template["nch"], 2)
-        fp16 = replace(workload, dtype="fp16")
-        self.assertEqual(desc.for_shape(fp16).template["nch"], 4)
-        self.assertEqual(desc.for_shape(replace(fp16, k=768)).template["nch"], 1)
-        self.assertIsNotNone(desc.validate(replace(fp16, k=640)))
-
-        bstat = self.profile.descriptor(21102611)
-        self.assertEqual(bstat.for_shape(workload).implementation, "bstat")
-        self.assertIsNotNone(bstat.validate(replace(workload, k=256)))
-        last_bstat_m = ((1 << 31) - 2) // (workload.topk * workload.k * 2)
-        self.assertEqual(bstat.for_shape(replace(workload, m=last_bstat_m)).implementation, "bstat")
-        wide_output = replace(workload, m=last_bstat_m + 1)
-        effective = bstat.for_shape(wide_output)
-        self.assertEqual((effective.implementation, effective.bm, effective.bn), ("prefill", 32, 128))
-        self.assertIn("signed int32 byte limit", effective.selection_notes[-1])
-        self.assertIsNone(bstat.validate(wide_output))
-        fallback = replace(workload, n=512, k=256)
-        self.assertEqual(bstat.for_shape(fallback).implementation, "prefill")
-        self.assertIsNone(bstat.validate(fallback))
-        self.assertIsNotNone(bstat.validate(replace(fallback, n=384)))
 
 
 class ModeDescriptorsTest(unittest.TestCase):

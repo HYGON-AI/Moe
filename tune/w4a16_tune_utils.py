@@ -82,7 +82,7 @@ class W4A16StageData:
 
 def make_inputs(shape, dtype, seed: int):
     import torch
-    from moe_utils.shuffle import w4a16_marlin_scale
+    from moe_utils.shuffle import w4a16_marlin_scale, w4a16_marlin_weight_1
 
     e, n, k, topk, m = shape.e, shape.n, shape.k, shape.topk, shape.m
     g = shape.group_size
@@ -110,7 +110,8 @@ def make_inputs(shape, dtype, seed: int):
         del ref_w
         if g == 32:
             scales = w4a16_marlin_scale(scales)
-        return W4A16StageData(a, packed.view(torch.uint32), scales, zeros,
+        qweight = w4a16_marlin_weight_1(packed).view(-1).view(torch.uint32).view(e, w_fp.shape[1], w_fp.shape[2] // 8)
+        return W4A16StageData(a, qweight, scales, zeros,
                                None if scale_rows is None else topk_weights, out_shape, ref, top_k)
 
     # GEMM1: hidden [M, K] x W1 [E, 2N, K] -> [M, topk, 2N]  (gate = first N columns, up = last N)

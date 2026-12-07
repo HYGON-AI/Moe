@@ -19,6 +19,7 @@ from moe_utils.utils import checkAllclose, logger, perftest, quantize_weights, s
 from moe_utils.moe import (
     get_aiter_moe_config,
     aiter_moe,
+    aiter_moe_shfl_weight,
     aiter_moe_shfl_scale,
     MoeSolutionType,
     MoeQuantType,
@@ -42,11 +43,12 @@ BACKEND_CHOICES = {
 
 
 class _MoeApi:
-    """The get-config / run / scale-shuffle entry points of one implementation."""
+    """The get-config / run / shuffle entry points of one implementation."""
 
-    def __init__(self, get_config, run, shfl_scale):
+    def __init__(self, get_config, run, shfl_weight, shfl_scale):
         self.get_aiter_moe_config = get_config
         self.aiter_moe = run
+        self.aiter_moe_shfl_weight = shfl_weight
         self.aiter_moe_shfl_scale = shfl_scale
 
 
@@ -55,7 +57,7 @@ def _moe_api(backend):
     which may resolve to either) only exist in the ``aiter`` package, so it is
     imported lazily and the default moe-c run does not depend on it."""
     if backend == SOL_MOE_C:
-        return _MoeApi(get_aiter_moe_config, aiter_moe, aiter_moe_shfl_scale)
+        return _MoeApi(get_aiter_moe_config, aiter_moe, aiter_moe_shfl_weight, aiter_moe_shfl_scale)
     try:
         from aiter import moe as aiter_moe_mod
     except ImportError as exc:
@@ -63,7 +65,7 @@ def _moe_api(backend):
             f"backend={backend or 'auto'} needs the aiter package (aiter.moe), "
             f"which could not be imported: {exc}") from exc
     return _MoeApi(aiter_moe_mod.get_aiter_moe_config, aiter_moe_mod.aiter_moe,
-                   aiter_moe_mod.aiter_moe_shfl_scale)
+                   aiter_moe_mod.aiter_moe_shfl_weight, aiter_moe_mod.aiter_moe_shfl_scale)
 
 
 def _unsupported_reason(backend, dtype, has_zp):
@@ -319,12 +321,6 @@ def test_aiter_moe_w4a16(m, k, n, e, topk, group_size, has_zp, dtype, inplace, r
     if reason:
         logger.info(f"[aiter_moe_w4a16] SKIP {m=}, backend={backend}: {reason}")
         return None
-    # The weights below are prepared in the canonical (unshuffled) layout.
-    assert not moe_cfg.need_shuffle, (
-        f"backend={backend} config requires shuffled weights "
-        f"(need_shuffle=True), which this test does not prepare: {moe_cfg.config}"
-    )
-
     data = prepare_w4a16_inputs(
         m, k, n, e, topk, group_size, has_zp, dtype, backend, moe_cfg)
 
@@ -336,6 +332,10 @@ def test_aiter_moe_w4a16(m, k, n, e, topk, group_size, has_zp, dtype, inplace, r
         f"block_shape={[0, group_size]}"
     )
 
+    if moe_cfg.need_shuffle:
+        data["w1_qweight"], data["w2_qweight"] = api.aiter_moe_shfl_weight(
+            data["w1_qweight"], data["w2_qweight"], moe_cfg
+        )
     if moe_cfg.need_shuffle_scale:
         data["w1_scales"], data["w2_scales"] = api.aiter_moe_shfl_scale(
             data["w1_scales"], data["w2_scales"], moe_cfg

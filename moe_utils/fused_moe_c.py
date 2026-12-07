@@ -1605,6 +1605,45 @@ def moe_align_block_size_dual(
     return r1, r2
 
 
+@triton.jit
+def _pack_w4a16_ck_ids_kernel(
+    sorted_ids, num_tokens_post_pad, capacity, num_tokens, topk: tl.constexpr,
+    block_size: tl.constexpr,
+):
+    offsets = tl.program_id(0) * block_size + tl.arange(0, block_size)
+    active = (offsets < capacity) & (offsets < tl.load(num_tokens_post_pad))
+    flat = tl.load(sorted_ids + offsets, mask=active, other=0)
+    packed = (flat // topk) | ((flat % topk) << 24)
+    packed = tl.where((flat >= 0) & (flat < num_tokens * topk), packed, num_tokens)
+    tl.store(sorted_ids + offsets, packed, mask=active)
+
+
+def _w4a16_route(
+    topk_ids, gemm1_bm, gemm2_bm, num_experts, expert_map, sorting,
+):
+    if gemm1_bm == gemm2_bm:
+        routing1 = moe_align_block_size(topk_ids, gemm1_bm, num_experts, expert_map)
+        routing2 = None
+    else:
+        routing1, routing2 = moe_align_block_size_dual(
+            topk_ids, gemm1_bm, gemm2_bm, num_experts, expert_map,
+        )
+
+    if sorting == 0:
+        # WASP's CK modes consume packed token/slot IDs. Keep the original
+        # expert mapping and padding, including the fused dual-BM alignment.
+        num_tokens, topk = topk_ids.shape
+        if num_tokens >= (1 << 24) or not 0 < topk <= (1 << 8):
+            raise ValueError("W4A16 CK routing requires tokens < 2**24 and 0 < topk <= 256")
+        block_size = 256
+        routings = (routing1,) if routing2 is None else (routing1, routing2)
+        for sorted_ids, _, num_tokens_post_pad in routings:
+            _pack_w4a16_ck_ids_kernel[(triton.cdiv(sorted_ids.numel(), block_size),)](
+                sorted_ids, num_tokens_post_pad, sorted_ids.numel(), num_tokens, topk, block_size,
+            )
+    return routing1, routing2
+
+
 def get_moe_sum_config(M, top_k, N):
     # 1D row-tile reduction: small M favours low occupancy per CU, large M wider tiles.
     if M < 32:
@@ -2630,13 +2669,21 @@ def w4a16_fuse_silu(mode) -> bool:
 
 
 def _default_w4a16_config(n, k, bottom):
-    # Both streamed-A launchers accept all full 128-column tiles and K steps
-    # of 256. This is a correctness fallback until the workload is retuned.
+    # General fallback when a shape has no tuned CSV row:
+    # prefer StreamHalfK (BM=64, BN=256) when N/K are multiples of 256,
+    # otherwise fall back to generalized Decode (BM=16, BN=64/128).
     out_n, reduce_k = (k, n) if bottom else (2 * n, k)
-    if not out_n or not reduce_k or out_n % 128 or reduce_k % 256:
+    if not out_n or not reduce_k:
         return None
-    bm, profile = (32, 540) if bottom else (48, 311)
-    return {"MODE": encode_channel_mode(2 if bottom else 1, 1, 1, bm, profile), "BLOCK_SIZE_M": bm}
+    if out_n % 256 == 0 and reduce_k % 256 == 0:
+        bm = 64
+        profile = 101 if bottom else 201
+        return {"MODE": encode_channel_mode(2 if bottom else 1, 1, 1, bm, profile), "BLOCK_SIZE_M": bm}
+    if out_n % 128 == 0 and reduce_k % (128 if bottom else 256) == 0:
+        bm = 16
+        profile = 101 if bottom else 201
+        return {"MODE": encode_channel_mode(2 if bottom else 1, 1, 0, bm, profile), "BLOCK_SIZE_M": bm}
+    return None
 
 
 CSV_NAMES = {
@@ -2681,9 +2728,7 @@ def _read_table(path, mtime_ns, size):
             modes, _ = decode_pair(row["sol_id"], same_bm=not w4a16)
             n, k = int(row["inter_dim"]), int(row["model_dim"])
             if w4a16:
-                specs = tuple(w4a16_spec(mode_id) for mode_id in modes)
-                if group_size == 128 and any(spec.implementation == "legacy_decode" for spec in specs):
-                    continue
+                tuple(w4a16_spec(mode_id) for mode_id in modes)
             else:
                 validate_channelwise_reduce_k(quant, modes[0], k, False, 2 * n)
                 validate_channelwise_reduce_k(quant, modes[1], n, True, k)
@@ -2759,9 +2804,7 @@ def write_config_csv(path, rows):
             group_size = int(row["q_size_k"])
             if int(row["q_size_n"]) != 0 or group_size not in (32, 128):
                 raise ValueError("W4A16 CSV requires q_size_n=0 and q_size_k=32 or 128")
-            specs = tuple(w4a16_spec(mode_id) for mode_id in modes)
-            if group_size == 128 and any(spec.implementation == "legacy_decode" for spec in specs):
-                raise ValueError(f"W4A16 legacy decode requires group_size=32: {row['sol_id']}")
+            tuple(w4a16_spec(mode_id) for mode_id in modes)
         merged[tuple(str(row[field]) for field in FIELDS if field not in ("sol_id", "time_us"))] = row
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", newline="") as stream:
@@ -4414,27 +4457,28 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         curr_a2_scale = (a2_scale[begin_chunk_idx:end_chunk_idx]
                          if a2_scale is not None else None)
 
-        find_best = os.environ.get("WHICH_TO_TEST")
+        find_best = None if use_int4_w4a16 else os.environ.get("WHICH_TO_TEST")
         use_moe_align_sorting = _moe_c_config_uses_moe_align(config, use_fp8_w8a8)
         if channelwise and config2 is not None:
             if config.get("BLOCK_SIZE_M") != config2.get("BLOCK_SIZE_M"):
                 raise ValueError("channelwise GEMM1/GEMM2 must have the same BLOCK_SIZE_M")
             if _moe_c_config_uses_moe_align(config2, use_fp8_w8a8) != use_moe_align_sorting:
                 raise ValueError("channelwise GEMM1/GEMM2 must use the same routing layout")
-        fuse_silu = dual_routing = False
-        if use_int4_w4a16 and not find_best and config2 is not None:
+        fuse_silu = False
+        if use_int4_w4a16:
             spec1 = w4a16_spec(config["MODE"])
             spec2 = w4a16_spec(config2["MODE"])
             if ((spec1.stage, spec2.stage) != (1, 2) or
                     (spec1.bm, spec2.bm) != (int(config["BLOCK_SIZE_M"]), int(config2["BLOCK_SIZE_M"]))):
                 raise ValueError("W4A16 mode stage/BM disagrees with the routing configuration")
+            if spec1.sorting != spec2.sorting:
+                raise ValueError("W4A16 GEMM1/GEMM2 must use the same routing layout")
             twin = w4a16_unfused_mode(config["MODE"])
             fuse_silu = twin is not None
             if fuse_silu and not (activation == "silu" and is_gated and gemm1_alpha is None
                                   and gemm1_limit is None):
                 config = dict(config, MODE=twin)
                 fuse_silu = False
-            dual_routing = int(config["BLOCK_SIZE_M"]) != int(config2["BLOCK_SIZE_M"])
         w4a16_gemm2_routing = None
         if use_w16a16:
             assert config2 is not None
@@ -4484,12 +4528,12 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                                                                 )
 
         else:
-            if dual_routing:
-                (sorted_token_ids, expert_ids, num_tokens_post_padded), w4a16_gemm2_routing = (
-                    moe_align_block_size_dual(curr_topk_ids, int(config["BLOCK_SIZE_M"]),
-                                              int(config2["BLOCK_SIZE_M"]),
-                                              global_num_experts, expert_map))
-            elif(use_int4_w4a16 or use_fp4_w4a16 or use_int8_w4a8 or use_fp4_w4a8 or use_int8_w8a16):
+            if use_int4_w4a16:
+                routing1, w4a16_gemm2_routing = _w4a16_route(
+                    curr_topk_ids, spec1.bm, spec2.bm, global_num_experts, expert_map, spec1.sorting,
+                )
+                sorted_token_ids, expert_ids, num_tokens_post_padded = routing1
+            elif(use_fp4_w4a16 or use_int8_w4a8 or use_fp4_w4a8 or use_int8_w8a16):
                 sorted_token_ids, expert_ids, num_tokens_post_padded = (
                     moe_align_block_size(curr_topk_ids, config["BLOCK_SIZE_M"],
                                         global_num_experts, expert_map))
