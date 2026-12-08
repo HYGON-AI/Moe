@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from moe_utils.channel_mode import mode
+from moe_utils.channel_mode import mode, supports_fp8_mixed_bm
 from moe_utils.w4a16_modes import (DECODE_BK, W4A16_CSV_NAME, W4A16_GROUP_SIZE,
                                    W4A16_MODE_SCHEMA, W4A16_MODES_BY_STAGE, W4A16_SPECS)
 from tune.hipc_runtime import CHECKOUT_ROOT, CONFIG_ROOT, IN_AITER, fused_moe, ops
@@ -1222,20 +1222,22 @@ def bench_direct(args: argparse.Namespace, stages) -> int:
         missing_best = False
         summary = {"shape": {"e": args.e, "n": args.n, "k": args.k, "topk": args.topk,
                              "cu": args.cu, "arch": args.arch, "quant": args.quant, "dtype": args.dtype},
-                   "objective": "gemm1_us + gemm2_us, same BM and routing", "m_results": {},
+                   "objective": "gemm1_us + gemm2_us among runtime-compatible pairs", "m_results": {},
                    "preparation_errors": preparation_errors}
         configs = {"gemm1": {}, "gemm2": {}}
         for m in args.m:
-            groups = _best_bm_pairs(rows, m)
+            groups = _best_bm_pairs(rows, m, quant=args.quant, num_experts=args.e)
             best = min(groups, key=lambda group: group["latency_us"]) if groups else None
             summary["m_results"][str(m)] = {"bm_groups": groups, "best": best}
             if best is None:
-                print(f"M={m}: no passing pair with the same BM and routing")
+                print(f"M={m}: no passing pair with compatible BM and routing")
                 missing_best = True
                 continue
             for stage in ("gemm1", "gemm2"):
-                configs[stage][str(m)] = {"MODE": best[stage]["mode"], "BLOCK_SIZE_M": best["bm"]}
-            print(f"M={m} BM={best['bm']} routing={best['sorting']} modes={best['gemm1']['mode']}/{best['gemm2']['mode']} sum_us={best['latency_us']:.3f}")
+                configs[stage][str(m)] = {"MODE": best[stage]["mode"], "BLOCK_SIZE_M": best[stage]["bm"]}
+            up, down = best["gemm1"], best["gemm2"]
+            print(f"M={m} BM={up['bm']}/{down['bm']} routing={best['sorting']} "
+                  f"modes={up['mode']}/{down['mode']} sum_us={best['latency_us']:.3f}")
         (args.out_dir / "best_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         for stage in ("gemm1", "gemm2"):
             name = _config_file_names(args.e, args.n, args.k, args.quant, stage == "gemm2", args.topk, args.cu)[0]
@@ -1272,16 +1274,25 @@ def _fastest_stage_pair(rows, score=attrgetter("latency_us")):
     return None
 
 
-def _best_bm_pairs(rows: List[DirectBenchRow], m: int) -> List[Dict[str, Any]]:
-    passed = [r for r in rows if r.m == m and r.ok and r.latency_us is not None]
-    groups = []
-    for bm, sorting in sorted({(r.bm, r.sorting) for r in passed}):
-        pair = _fastest_stage_pair([r for r in passed if (r.bm, r.sorting) == (bm, sorting)])
-        if pair is None:
+def _best_bm_pairs(rows: List[DirectBenchRow], m: int, *, quant="", num_experts=0) -> List[Dict[str, Any]]:
+    fastest = {"gemm1": {}, "gemm2": {}}
+    for row in rows:
+        if row.m != m or not row.ok or row.latency_us is None:
             continue
-        g1, g2 = pair
-        groups.append({"bm": bm, "sorting": sorting, "gemm1": asdict(g1), "gemm2": asdict(g2),
-                       "latency_us": g1.latency_us + g2.latency_us})
+        stages = fastest[row.stage]
+        key = (row.bm, row.sorting)
+        if key not in stages or row.latency_us < stages[key].latency_us:
+            stages[key] = row
+
+    groups = []
+    for (bm1, sorting), g1 in sorted(fastest["gemm1"].items()):
+        mixed_bm = quant == "fp8_w8a8" and supports_fp8_mixed_bm(sorting == "moe_align", num_experts)
+        for (bm2, sorting2), g2 in sorted(fastest["gemm2"].items()):
+            if sorting != sorting2 or (bm1 != bm2 and not mixed_bm):
+                continue
+            groups.append({"bm": bm1 if bm1 == bm2 else None, "sorting": sorting,
+                           "gemm1": asdict(g1), "gemm2": asdict(g2),
+                           "latency_us": g1.latency_us + g2.latency_us})
     return groups
 
 

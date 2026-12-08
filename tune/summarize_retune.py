@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tune_existing_moe_c_configs import (CONFIG_ROOT, discover_shapes, default_cu_for_arch,
                                          bottom_name, write_json)
+from moe_utils.channel_mode import decode_config_pair, mode_bm
 
 
 def shape_key(shape):
@@ -50,13 +51,15 @@ def main():
                 continue
             up, down = best["gemm1"], best["gemm2"]
             assert up["ok"] and down["ok"]
-            assert up["bm"] == down["bm"] == best["bm"]
             assert up["sorting"] == down["sorting"] == best["sorting"]
+            modes = decode_config_pair(f"{up['mode']}+{down['mode']}", quant, key[1])
+            assert (up["bm"], down["bm"]) == tuple(mode_bm(mode_id) for mode_id in modes)
             top[str(m)] = {"MODE": up["mode"], "BLOCK_SIZE_M": up["bm"]}
             bottom[str(m)] = {"MODE": down["mode"], "BLOCK_SIZE_M": down["bm"]}
             stat["selected_m"] += 1
             selected.append({"quant": quant, "e": key[1], "n": key[2], "k": key[3],
-                             "topk": key[4], "cu": key[5], "m": m, "bm": up["bm"],
+                             "topk": key[4], "cu": key[5], "m": m, "bm": best["bm"],
+                             "up_bm": up["bm"], "down_bm": down["bm"],
                              "routing": up["sorting"], "up_mode": up["mode"], "down_mode": down["mode"],
                              "up_us": up["latency_us"], "down_us": down["latency_us"],
                              "sum_us": best["latency_us"]})
@@ -65,7 +68,7 @@ def main():
         write_json(dest / filename, top)
         write_json(dest / bottom_name(filename), bottom)
     report = {"arch": args.arch, "stats": stats, "missing": missing,
-              "objective": "independent GEMM1 + GEMM2 kernel time; same BM and routing"}
+              "objective": "independent GEMM1 + GEMM2 kernel time among runtime-compatible pairs"}
     write_json(args.out_dir / "summary.json", report)
     if selected:
         with (args.out_dir / "selected_pairs.csv").open("w", newline="") as f:
