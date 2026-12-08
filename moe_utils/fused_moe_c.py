@@ -1586,8 +1586,8 @@ def moe_align_block_size_dual(
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """moe_align_block_size for two block sizes in one pass (e.g. a BM128 gemm1 and a BM64 gemm2).
     Returns the two (sorted_token_ids, expert_ids, num_tokens_post_padded) routings."""
-    if num_experts not in (256, 384, 896):
-        # the fused kernel is only instantiated for these expert counts
+    if not (0 < num_experts <= 1024):
+        # the fused dual-align kernel supports 1..1024 experts
         return (moe_align_block_size(topk_ids, block_size, num_experts, expert_map),
                 moe_align_block_size(topk_ids, block_size2, num_experts, expert_map))
 
@@ -2722,10 +2722,11 @@ def _read_table(path, mtime_ns, size):
             quant = next((q for q, label in QUANT_TYPES.items() if label == row["quant_type"]), None)
             assert quant is not None, f"{path}:{line}: invalid quant_type"
             w4a16 = quant == "int4_w4a16"
+            allow_dual_bm = quant in ("int4_w4a16", "fp8_w8a8")
             group_size = int(row["q_size_k"])
             assert int(row["q_size_n"]) == 0 and group_size in ((32, 128) if w4a16 else (0,)), (
                 f"{path}:{line}: unexpected quantization group")
-            modes, _ = decode_pair(row["sol_id"], same_bm=not w4a16)
+            modes, _ = decode_pair(row["sol_id"], same_bm=not allow_dual_bm)
             n, k = int(row["inter_dim"]), int(row["model_dim"])
             if w4a16:
                 tuple(w4a16_spec(mode_id) for mode_id in modes)
@@ -2771,7 +2772,7 @@ def find_csv_config(root, arch, quant, e, n, k, topk, cu, bottom, indtype=None, 
     table = min(candidates, key=lambda item: item[0])[1]
     result = {}
     for token, sol in table.items():
-        modes, _ = decode_pair(sol, same_bm=quant != "int4_w4a16")
+        modes, _ = decode_pair(sol, same_bm=quant not in ("int4_w4a16", "fp8_w8a8"))
         mode = modes[int(bottom)]
         result[token] = {"MODE": mode, "BLOCK_SIZE_M": mode // 1000 % 100 * 16}
     return result
@@ -2799,7 +2800,8 @@ def write_config_csv(path, rows):
                 merged[tuple(str(row[field]) for field in FIELDS if field not in ("sol_id", "time_us"))] = row
     for row in rows:
         w4a16 = row["quant_type"] == "int4_w4a16_group"
-        modes, _ = decode_pair(row["sol_id"], same_bm=not w4a16)
+        allow_dual_bm = row["quant_type"] in ("int4_w4a16_group", "fp8_w8a8_channel")
+        modes, _ = decode_pair(row["sol_id"], same_bm=not allow_dual_bm)
         if w4a16:
             group_size = int(row["q_size_k"])
             if int(row["q_size_n"]) != 0 or group_size not in (32, 128):
@@ -2819,7 +2821,7 @@ def rows_from_pair(top, bottom, arch, quant, e, n, k, topk=None, cu=None,
     rows = []
     for token in sorted(top, key=int):
         sol = f"{top[token]['MODE']}+{bottom[token]['MODE']}"
-        modes, _ = decode_pair(sol, same_bm=quant != "int4_w4a16")
+        modes, _ = decode_pair(sol, same_bm=quant not in ("int4_w4a16", "fp8_w8a8"))
         for config, mode in zip((top[token], bottom[token]), modes):
             bm = mode // 1000 % 100 * 16
             assert int(config.get("BLOCK_SIZE_M", bm)) == bm, f"Config BM disagrees with {sol}"
@@ -4460,7 +4462,7 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         find_best = None if use_int4_w4a16 else os.environ.get("WHICH_TO_TEST")
         use_moe_align_sorting = _moe_c_config_uses_moe_align(config, use_fp8_w8a8)
         if channelwise and config2 is not None:
-            if config.get("BLOCK_SIZE_M") != config2.get("BLOCK_SIZE_M"):
+            if not use_fp8_w8a8 and config.get("BLOCK_SIZE_M") != config2.get("BLOCK_SIZE_M"):
                 raise ValueError("channelwise GEMM1/GEMM2 must have the same BLOCK_SIZE_M")
             if _moe_c_config_uses_moe_align(config2, use_fp8_w8a8) != use_moe_align_sorting:
                 raise ValueError("channelwise GEMM1/GEMM2 must use the same routing layout")
@@ -4539,9 +4541,16 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                         global_num_experts, expert_map))
             else:
                 if (use_fp8_w8a8 or use_int8_w8a8) and use_moe_align_sorting:
-                    sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                        moe_align_block_size(curr_topk_ids, config["BLOCK_SIZE_M"],
-                                            global_num_experts, expert_map))
+                    if (use_fp8_w8a8 and config2 is not None
+                            and config["BLOCK_SIZE_M"] != config2["BLOCK_SIZE_M"]):
+                        routing1, w4a16_gemm2_routing = moe_align_block_size_dual(
+                            curr_topk_ids, config["BLOCK_SIZE_M"], config2["BLOCK_SIZE_M"],
+                            global_num_experts, expert_map)
+                        sorted_token_ids, expert_ids, num_tokens_post_padded = routing1
+                    else:
+                        sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                            moe_align_block_size(curr_topk_ids, config["BLOCK_SIZE_M"],
+                                                global_num_experts, expert_map))
                 else:
                     sorted_token_ids,_,expert_ids, num_tokens_post_padded,_,_  =  moe_sorting_ck(
                                                                                     curr_topk_ids,
@@ -4552,6 +4561,14 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                                                                     config["BLOCK_SIZE_M"],
                                                                                     expert_mask=None,
                                                                                 )
+                    if (use_fp8_w8a8 and config2 is not None
+                            and config["BLOCK_SIZE_M"] != config2["BLOCK_SIZE_M"]):
+                        s2, _, e2, n2, _, _ = moe_sorting_ck(
+                            curr_topk_ids, curr_topk_weights, global_num_experts,
+                            model_dim, compute_dtype, config2["BLOCK_SIZE_M"],
+                            expert_mask=None,
+                        )
+                        w4a16_gemm2_routing = (s2, e2, n2)
 
         invoke_fused_moe_kernel_marlin(curr_hidden_states,
                                 w1,
@@ -4666,24 +4683,37 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                 selected_m_key=config.get("selected_m_key", config.get("key_selected")) ,
                                 block_shape=block_shape,
                                 real_size_k=None)
-        mode_use_triton_moe_sum = out_hidden_states.dtype == torch.float16 or  \
-                                  out_hidden_states.dtype == torch.bfloat16 or \
-                                  out_hidden_states.dtype == torch.float32
-
-        mode_use_triton_moe_sum = True
+        chunk_out = out_hidden_states[begin_chunk_idx:end_chunk_idx]
+        sum_vec = 2 if chunk_out.dtype == torch.float32 else 4
+        use_hip_moe_sum_v2 = (
+            1 <= top_k_num <= 10
+            and chunk_out.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and intermediate_cache3.dtype == chunk_out.dtype
+            and intermediate_cache3.stride(2) == 1
+            and intermediate_cache3.size(2) == chunk_out.size(1)
+            and intermediate_cache3.size(2) % sum_vec == 0
+            and intermediate_cache3.stride(0) % sum_vec == 0
+            and intermediate_cache3.stride(1) % sum_vec == 0
+            and chunk_out.is_contiguous()
+        )
 
         if top_k_num == 1:
             moe_out = intermediate_cache3[:, 0, :out_hidden_states.shape[1]]
-            out_hidden_states[begin_chunk_idx:end_chunk_idx].copy_(moe_out)
+            chunk_out.copy_(moe_out)
             if routed_scaling_factor != 1.0:
-                out_hidden_states[begin_chunk_idx:end_chunk_idx].mul_(routed_scaling_factor)
-        elif mode_use_triton_moe_sum:
-            # triton_moe_sum_noaiter(intermediate_cache3.view(*intermediate_cache3.shape),
-            #                out_hidden_states[begin_chunk_idx:end_chunk_idx])
-            triton_moe_sum_noaiter(intermediate_cache3.view(*intermediate_cache3.shape), out_hidden_states[begin_chunk_idx:end_chunk_idx] , routed_scaling_factor)
+                chunk_out.mul_(routed_scaling_factor)
+        elif use_hip_moe_sum_v2:
+            moe_c_moe_sum_opt_v2(
+                intermediate_cache3.view(*intermediate_cache3.shape),
+                chunk_out,
+                routed_scaling_factor,
+            )
         else:
-            moe_c_moe_sum_opt_v2(intermediate_cache3.view(*intermediate_cache3.shape),
-                        out_hidden_states[begin_chunk_idx:end_chunk_idx],routed_scaling_factor)
+            triton_moe_sum_noaiter(
+                intermediate_cache3.view(*intermediate_cache3.shape),
+                chunk_out,
+                routed_scaling_factor,
+            )
 
 
 

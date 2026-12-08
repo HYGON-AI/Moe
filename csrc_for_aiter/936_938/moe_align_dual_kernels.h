@@ -197,8 +197,8 @@ void moe_c_sgl_moe_align_block_size_dual(torch::Tensor topk_ids, int64_t num_exp
                                          int64_t block_size2, torch::Tensor sorted_token_ids2,
                                          torch::Tensor experts_ids2, torch::Tensor num_tokens_post_pad2)
 {
-  TORCH_CHECK(num_experts == 256 || num_experts == 384 || num_experts == 896,
-              "sgl_moe_align_block_size_dual kernel only supports 256, 384 or 896 experts.");
+  TORCH_CHECK(num_experts > 0 && num_experts <= 1024,
+              "sgl_moe_align_block_size_dual kernel requires 1 <= num_experts <= 1024.");
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto options = torch::TensorOptions().dtype(torch::kInt).device(topk_ids.device());
