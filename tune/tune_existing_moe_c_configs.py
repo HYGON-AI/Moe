@@ -33,6 +33,7 @@ TUNE_HIPC = ROOT / "tune" / "tune_moe_hipc.py"
 TUNE_W4A8 = ROOT / "tune" / "tune_moe_w4a8_perchannel.py"
 sys.path.insert(0, str(ROOT))
 from moe_utils.fused_moe_c import CSV_NAMES, rows_from_pair, write_config_csv
+from tune.tune_moe_hipc import DirectBenchRow, _best_bm_pairs
 
 
 @dataclass(frozen=True)
@@ -188,24 +189,19 @@ def run_cmd(cmd: List[str], env: Dict[str, str], cwd: Path, log_path: Path, time
             return 124
 
 
-def best_rows_from_rows(rows: List[Dict[str, str]]) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, int]]]:
-    best_top: Dict[str, Dict[str, int]] = {}
-    best_bottom: Dict[str, Dict[str, int]] = {}
-    for m in sorted({int(r["m"]) for r in rows if r.get("ok") == "True"}):
-        passed = [r for r in rows if int(r["m"]) == m and r.get("ok") == "True" and r.get("latency_us")]
-        pairs = []
-        for bm, sorting in {(int(r["bm"]), r["sorting"]) for r in passed}:
-            up = [r for r in passed if r["stage"] == "gemm1" and (int(r["bm"]), r["sorting"]) == (bm, sorting)]
-            down = [r for r in passed if r["stage"] == "gemm2" and (int(r["bm"]), r["sorting"]) == (bm, sorting)]
-            if up and down:
-                g1 = min(up, key=lambda r: float(r["latency_us"]))
-                g2 = min(down, key=lambda r: float(r["latency_us"]))
-                pairs.append((float(g1["latency_us"]) + float(g2["latency_us"]), g1, g2))
+def best_rows_from_rows(rows: List[Dict[str, str]], *, quant="", num_experts=0
+                        ) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, int]]]:
+    passed = [DirectBenchRow(int(r["m"]), r["stage"], int(r["mode"]), int(r["bm"]),
+                             r["sorting"], float(r["latency_us"]), True)
+              for r in rows if r.get("ok") == "True" and r.get("latency_us")]
+    configs = {"gemm1": {}, "gemm2": {}}
+    for m in sorted({r.m for r in passed}):
+        pairs = _best_bm_pairs(passed, m, quant=quant, num_experts=num_experts)
         if pairs:
-            _, g1, g2 = min(pairs, key=lambda p: p[0])
-            best_top[str(m)] = {"MODE": int(g1["mode"]), "BLOCK_SIZE_M": int(g1["bm"])}
-            best_bottom[str(m)] = {"MODE": int(g2["mode"]), "BLOCK_SIZE_M": int(g2["bm"])}
-    return best_top, best_bottom
+            best = min(pairs, key=lambda pair: pair["latency_us"])
+            for stage, config in configs.items():
+                config[str(m)] = {"MODE": best[stage]["mode"], "BLOCK_SIZE_M": best[stage]["bm"]}
+    return configs["gemm1"], configs["gemm2"]
 
 
 def rows_from_csv(path: Path) -> List[Dict[str, str]]:
@@ -286,7 +282,7 @@ def tune_w8a8(shape: ConfigShape, args: argparse.Namespace, env: Dict[str, str],
 
     combined_csv = shape_run / f"{shape.quant}_{shape.arch}_{shape.label}_combined_direct_bench.csv"
     write_csv(combined_csv, all_rows)
-    best_top, best_bottom = best_rows_from_rows(all_rows)
+    best_top, best_bottom = best_rows_from_rows(all_rows, quant=shape.quant, num_experts=shape.e)
     config_dir = args.out_dir / "configs" / shape.arch / shape.quant
     write_json(config_dir / shape.runtime_filename, best_top)
     write_json(config_dir / bottom_name(shape.runtime_filename), best_bottom)
@@ -377,7 +373,7 @@ def tune_inprocess(shape: ConfigShape, args: argparse.Namespace,
     rc = run_cmd(cmd, env, ROOT, run / "run.log")
     csvs = sorted(run.glob("*_direct_bench.csv"))
     rows = rows_from_csv(csvs[-1]) if csvs else []
-    top, bottom = best_rows_from_rows(rows)
+    top, bottom = best_rows_from_rows(rows, quant=shape.quant, num_experts=shape.e)
     dest = args.out_dir / "configs" / shape.arch / shape.quant
     write_json(dest / shape.runtime_filename, top)
     write_json(dest / bottom_name(shape.runtime_filename), bottom)

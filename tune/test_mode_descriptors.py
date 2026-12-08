@@ -226,6 +226,51 @@ class ModeDescriptorsTest(unittest.TestCase):
         top, bottom = best_rows_from_rows(csv_rows)
         self.assertEqual((top["1"]["MODE"], bottom["1"]["MODE"]), (3, 4))
 
+    def test_fp8_mixed_bm_pair_selection_and_batch_export(self):
+        from dataclasses import asdict
+        from tune.tune_existing_moe_c_configs import best_rows_from_rows
+
+        rows = [DirectBenchRow(1, "gemm1", 11308101, 128, "moe_align", 2, True),
+                DirectBenchRow(1, "gemm2", 21304101, 64, "moe_align", 3, True),
+                DirectBenchRow(1, "gemm2", 21308101, 128, "moe_align", 8, True),
+                DirectBenchRow(1, "gemm1", 10308101, 128, "ck_sorting", 0.1, True),
+                DirectBenchRow(1, "gemm2", 20304101, 64, "ck_sorting", 0.1, True)]
+        csv_rows = [{k: str(v) for k, v in asdict(r).items()} for r in rows]
+        for quant, e, expected in (("fp8_w8a8", 1, 64), ("fp8_w8a8", 1024, 64),
+                                   ("fp8_w8a8", 1025, 128), ("int8_w8a8", 512, 128)):
+            pairs = _best_bm_pairs(rows, 1, quant=quant, num_experts=e)
+            best = min(pairs, key=lambda pair: pair["latency_us"])
+            top, bottom = best_rows_from_rows(csv_rows, quant=quant, num_experts=e)
+            self.assertEqual(best["gemm2"]["bm"], expected)
+            self.assertEqual((top["1"]["BLOCK_SIZE_M"], bottom["1"]["BLOCK_SIZE_M"]), (128, expected))
+
+    def test_fp8_csv_validation_and_shape_fallback_apply_mixed_bm_rule(self):
+        from moe_utils.fused_moe_c import CSV_NAMES, find_csv_config, rows_from_pair, write_config_csv
+
+        quant = "fp8_w8a8"
+        rows = rows_from_pair({4096: {"MODE": 11308101}}, {4096: {"MODE": 21304101}},
+                              "gfx938", quant, 512, 256, 2048, 10, 72, ("torch.bfloat16",))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / CSV_NAMES[quant]
+            write_config_csv(path, rows)
+            lookup = lambda e, bottom: find_csv_config(directory, "gfx938", quant, e, 256,
+                                                       2048, 10, 72, bottom)
+            self.assertEqual(lookup(512, False)[4096]["BLOCK_SIZE_M"], 128)
+            self.assertEqual(lookup(512, True)[4096]["BLOCK_SIZE_M"], 64)
+            self.assertIsNone(lookup(1025, False))
+            same_bm = dict(rows[0], expert=513, sol_id="10308101+20308101")
+            write_config_csv(path, [same_bm])
+            self.assertEqual(lookup(1025, True)[4096]["BLOCK_SIZE_M"], 128)
+            contents = path.read_text()
+            for invalid in (dict(rows[0], sol_id="10308101+20304101"),
+                            dict(rows[0], expert=1025)):
+                with self.assertRaisesRegex(ValueError, "FP8 mixed BM"):
+                    write_config_csv(path, [invalid])
+                self.assertEqual(path.read_text(), contents)
+            path.write_text(contents.replace("11308101+21304101", "10308101+20304101") + "\n")
+            with self.assertRaisesRegex(ValueError, "FP8 mixed BM"):
+                lookup(512, True)
+
     def test_stage_goldens_use_independent_route_inputs(self):
         import torch
         from tune.tune_moe_hipc import _w8a8_stage_reference

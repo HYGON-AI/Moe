@@ -924,6 +924,8 @@ void moe_w8a8_fp8_wasp_kernel(MoeWaspParams<FirstStage, CkSorting> params) {
 
 } // namespace moe_c_w8a8_fp8_wasp
 
+#include "moe_w8a8_fp8_ares_prefill.h"
+
 template<bool FirstStage, bool CkSorting, typename OutT, int WavesM, int BlockM>
 void launch_moe_w8a8_fp8_wasp(const GemmParams<char, OutT>& p) {
     using namespace moe_c_w8a8_fp8_wasp;
@@ -975,6 +977,34 @@ void launch_moe_w8a8_fp8_wasp(const GemmParams<char, OutT>& p) {
     const dim3 grid(p.size_n / Cfg::kBlockN, (p.sorted_token_lens + BlockM - 1) / BlockM);
     const uint64_t output_rows = static_cast<uint64_t>(p.size_m) * (FirstStage ? p.real_topk : 1);
     const bool fits_buffer_store = output_rows * p.size_n * sizeof(OutT) < 0x80000000ull;
+
+    // Generalized A-Resident NLoop fast path for GEMM2 when A + metadata LDS <= 32 KB
+    // (preserves 2 blocks/CU = 16 waves/CU, zero in-loop barriers, 16B slc stores).
+    if constexpr (!FirstStage && WavesM == 1 && (BlockM == 64 || BlockM == 128)) {
+        const int num_m_blocks = (p.sorted_token_lens + BlockM - 1) / BlockM;
+        const int n_blocks = p.size_n / kAresBlockN;
+        const int ares_lds = BlockM * p.size_k + 2 * BlockM * static_cast<int>(sizeof(int32_t));
+        if (ares_lds <= 32768 && n_blocks >= 2 && (n_blocks % 2 == 0)) {
+            int n_iters = 2;
+            if ((n_blocks % 8 == 0) && (n_blocks / 8) * num_m_blocks >= 288)
+                n_iters = 8;
+            else if ((n_blocks % 4 == 0) && (n_blocks / 4) * num_m_blocks >= 288)
+                n_iters = 4;
+            const dim3 ares_grid(n_blocks / n_iters, num_m_blocks);
+            if (fits_buffer_store) {
+                hipLaunchKernelGGL(
+                    (moe_w8a8_fp8_ares_gemm2_kernel<CkSorting, OutT, true, BlockM>),
+                    ares_grid, dim3(kAresThreads), ares_lds,
+                    at::cuda::getCurrentHIPStream(), params, n_iters);
+            } else {
+                hipLaunchKernelGGL(
+                    (moe_w8a8_fp8_ares_gemm2_kernel<CkSorting, OutT, false, BlockM>),
+                    ares_grid, dim3(kAresThreads), ares_lds,
+                    at::cuda::getCurrentHIPStream(), params, n_iters);
+            }
+            return;
+        }
+    }
 
     if (fits_buffer_store) {
         hipLaunchKernelGGL(
