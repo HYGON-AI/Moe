@@ -106,6 +106,15 @@ void launch_moe_w4a8_first_stage_prefill_GEMM1Nloop(const GemmParams_w4a8<T, T_h
 template <int FIXED_SIZE_K, int N_LOOP_NUM, int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden>
 void launch_moe_w4a8_second_stage_prefill_fixed_k(const GemmParams_w4a8<T, T_hidden> &params);
 
+template <bool FirstStage, int BlockM, typename OutT>
+void launch_moe_w4a8_m3_bf(const GemmParams_w4a8<char, OutT> &params);
+
+template <bool FirstStage, int BlockM, typename OutT>
+void launch_moe_w4a8_wasp_4p8c_bn512(const GemmParams_w4a8<char, OutT> &params);
+
+template <bool FirstStage, int BlockM, typename OutT>
+void launch_moe_w4a8_bk128_bn512(const GemmParams_w4a8<char, OutT> &params);
+
 template <typename scalar_t>
 using KernelFunc_w4a8 = std::function<void(const GemmParams_w4a8<char, scalar_t> &)>;
 
@@ -149,6 +158,22 @@ using KernelFunc_w4a8 = std::function<void(const GemmParams_w4a8<char, scalar_t>
     W4A8_GEMM2_DOWN_K192_FASTPATH_MODE_ENTRIES_FOR_BM(16), W4A8_GEMM2_DOWN_K192_FASTPATH_MODE_ENTRIES_FOR_BM(32), \
         W4A8_GEMM2_DOWN_K192_FASTPATH_MODE_ENTRIES_FOR_BM(48), W4A8_GEMM2_DOWN_K192_FASTPATH_MODE_ENTRIES_FOR_BM(64)
 
+#define W4A8_WASP_M3_BF_ENTRY(STAGE, BM) \
+    {MOE_W4A8_MODE(STAGE, 1, 4, BM, 101), \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_m3_bf<(STAGE) == 1, BM, scalar_t>(p); }}
+
+#define W4A8_WASP_M3_BF_ENTRIES(STAGE) \
+    W4A8_WASP_M3_BF_ENTRY(STAGE, 64),  \
+    W4A8_WASP_M3_BF_ENTRY(STAGE, 128), \
+    W4A8_WASP_M3_BF_ENTRY(STAGE, 192), \
+    W4A8_WASP_M3_BF_ENTRY(STAGE, 256)
+
+#define W4A8_WASP_BN512_ENTRIES(STAGE)                                                                                         \
+    {MOE_W4A8_MODE(STAGE, 1, 4, 128, 201),                                                                                     \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_wasp_4p8c_bn512<(STAGE) == 1, 128, scalar_t>(p); }},       \
+    {MOE_W4A8_MODE(STAGE, 1, 4, 128, 301),                                                                                     \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bk128_bn512<(STAGE) == 1, 128, scalar_t>(p); }}
+
 template <typename scalar_t>
 static std::unordered_map<int, KernelFunc_w4a8<scalar_t>> kernel_maps_gemm1_decode_w4a8 = {
     {MOE_W4A8_MODE(1, 1, 0, 16, 104), [](const GemmParams_w4a8<char, scalar_t> &p)
@@ -184,6 +209,8 @@ static std::unordered_map<int, KernelFunc_w4a8<scalar_t>> kernel_maps_gemm1_pref
     {MOE_W4A8_MODE(1, 1, 1, 48, 203), [](const GemmParams_w4a8<char, scalar_t> &p)
      { launch_moe_w4a8_first_stage_prefill<48, 128, 64, 48, 32, 64, 2>(p); }},
     W4A8_GEMM1_NLOOP_BN128_MODE_ENTRIES,
+    W4A8_WASP_M3_BF_ENTRIES(1),
+    W4A8_WASP_BN512_ENTRIES(1),
 
 };
 
@@ -198,6 +225,7 @@ static std::unordered_map<int, KernelFunc_w4a8<scalar_t>> kernel_maps_gemm1_pref
     {MOE_W4A8_MODE(1, 1, 1, 48, 203), [](const GemmParams_w4a8<char, scalar_t> &p)
      { launch_moe_w4a8_first_stage_prefill_GEMM1N256<48, 128, 64, 48, 32, 64, 2>(p); }},
     W4A8_GEMM1_NLOOP_BN128_MODE_ENTRIES,
+    W4A8_WASP_M3_BF_ENTRIES(1),
 
 };
 
@@ -214,8 +242,14 @@ static std::unordered_map<int, KernelFunc_w4a8<scalar_t>> kernel_maps_gemm2_pref
      { launch_moe_w4a8_second_stage_prefill<64, 128, 64, 64, 32, 64, 2>(p); }},
     W4A8_GEMM2_DOWN_RUNTIME_K_MODE_ENTRIES,
     W4A8_GEMM2_DOWN_K192_FASTPATH_MODE_ENTRIES,
+    W4A8_WASP_M3_BF_ENTRIES(2),
+    W4A8_WASP_BN512_ENTRIES(2),
 
 };
+
+#undef W4A8_WASP_M3_BF_ENTRY
+#undef W4A8_WASP_M3_BF_ENTRIES
+#undef W4A8_WASP_BN512_ENTRIES
 
 #undef W4A8_GEMM1_NLOOP_BN128_ENTRY
 #undef W4A8_GEMM1_NLOOP_BN128_MODE_ENTRY

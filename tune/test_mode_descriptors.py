@@ -394,6 +394,24 @@ class ModeDescriptorsTest(unittest.TestCase):
             self.assertIsNone(desc.validate(shape(n=640)))
         self.assertFalse(any((c.mode // 100_000) % 10 == 3 for c in candidates))
 
+    def test_w4_wasp_family4_descriptors(self):
+        profile = PROFILES["int8_w4a8"]
+        for stage in (1, 2):
+            for bm in (64, 128, 192, 256):
+                m3 = profile.descriptor(mode(stage, 1, 4, bm, 101))
+                self.assertEqual((m3.kernel, m3.bm, m3.bn, m3.bk), ("launch_moe_w4a8_m3_bf", bm, 256, 64))
+                self.assertIsNone(m3.validate(shape(n=2048, k=6144, m=4096)))
+                self.assertIsNone(m3.validate(shape(n=128, k=6144, m=4096)))
+                self.assertIsNotNone(m3.validate(shape(n=192, k=6144, m=4096)))
+            wasp = profile.descriptor(mode(stage, 1, 4, 128, 201))
+            self.assertEqual((wasp.kernel, wasp.bm, wasp.bn, wasp.bk), ("launch_moe_w4a8_wasp_4p8c_bn512", 128, 512, 128))
+            self.assertIsNone(wasp.validate(shape(n=2048, k=6144, m=4096)))
+            if stage == 1:
+                self.assertIsNotNone(wasp.validate(shape(n=128, k=6144, m=4096)))
+            bk128 = profile.descriptor(mode(stage, 1, 4, 128, 301))
+            self.assertEqual((bk128.kernel, bk128.bm, bk128.bn, bk128.bk), ("launch_moe_w4a8_bk128_bn512", 128, 512, 128))
+            self.assertIsNone(bk128.validate(shape(n=2048, k=6144, m=16384)))
+
 
 if __name__ == "__main__":
     unittest.main()

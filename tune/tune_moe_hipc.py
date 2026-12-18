@@ -356,16 +356,21 @@ def _w8a8_fp8_modes() -> Dict[int, Tuple[int, ...]]:
 
 def _w4a8_modes() -> Dict[int, Tuple[int, ...]]:
     bms = (16, 32, 48, 64)
+    wasp_bms = (64, 128, 192, 256)
     gemm1 = []
     gemm1 += _decode_modes(1, 1, {16: (104,)})
     gemm1 += _ordinary_modes(1, 1, 1, ((16, 201), (32, 202), (48, 203), (64, 204)))
     gemm1 += _nloop_modes(1, 1, 2, bms, (1, 2, 3, 4, 5))
+    gemm1 += [(1, 1, 4, bm, 101) for bm in wasp_bms]
+    gemm1 += [(1, 1, 4, 128, profile) for profile in (201, 301)]
 
     gemm2 = []
     gemm2 += _decode_modes(2, 1, {16: (101,), 32: (102,), 48: (103,), 64: (104,)})
     gemm2 += _ordinary_modes(2, 1, 1, ((16, 201), (32, 202), (48, 203), (64, 204)))
     gemm2 += _nloop_modes(2, 1, 2, bms, (1, 2, 3, 4))
     gemm2 += _nloop_modes(2, 1, 3, bms, (1, 2, 3, 4))
+    gemm2 += [(2, 1, 4, bm, 101) for bm in wasp_bms]
+    gemm2 += [(2, 1, 4, 128, profile) for profile in (201, 301)]
     return {1: _modes(gemm1), 2: _modes(gemm2)}
 
 
@@ -393,6 +398,26 @@ def _describe_mode(quant: str, cand: Candidate) -> ModeDescriptor:
             recommended_m_min=513,
             source=("csrc_for_aiter/936_938/moe_w8a8_fp8_wasp.h"
                     if is_fp8 else "csrc_for_aiter/936_938/moe_w8a8_int8_wasp.h"),
+        )
+    if quant == "int8_w4a8" and cand.family == 4:
+        if cand.profile == 101:
+            return ModeDescriptor(
+                quant=quant, mode=cand.mode, stage=cand.stage, sorting=cand.sorting,
+                family=cand.family, kernel="launch_moe_w4a8_m3_bf",
+                bm=cand.bm, bn=256, bk=64, wm=cand.bm, wn=32, wk=64,
+                stages=2, nloop=1, k_step=128, min_reduce_k=128,
+                input_dtypes=("bf16", "fp16"), recommended_m_min=513,
+                source="csrc_for_aiter/936_938/moe_w4a8_wasp.h",
+            )
+        kernel = ("launch_moe_w4a8_wasp_4p8c_bn512" if cand.profile == 201
+                  else "launch_moe_w4a8_bk128_bn512")
+        return ModeDescriptor(
+            quant=quant, mode=cand.mode, stage=cand.stage, sorting=cand.sorting,
+            family=cand.family, kernel=kernel,
+            bm=cand.bm, bn=512, bk=128, wm=cand.bm, wn=64, wk=128,
+            stages=2, nloop=1, k_step=128, min_reduce_k=128,
+            input_dtypes=("bf16", "fp16"), recommended_m_min=513,
+            source="csrc_for_aiter/936_938/moe_w4a8_wasp.h",
         )
     up_k = (2048, 3072, 4096, 6144, 7168)
     fp8_up_k = (1280, *up_k)
@@ -519,7 +544,7 @@ PROFILES: Dict[str, QuantProfile] = {
     "int4_w4a16": QuantProfile("int4_w4a16", ("int4_w4a16",), (0, 1), (0, 1, 3), (), W4A16_MODES_BY_STAGE),
     "fp8_w8a8": QuantProfile("fp8_w8a8", ("fp8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_fp8_modes()),
     "int8_w8a8": QuantProfile("int8_w8a8", ("int8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_int8_modes()),
-    "int8_w4a8": QuantProfile("int8_w4a8", ("int8_w4a8",), (1,), (0, 1, 2, 3), (201, 202, 203, 204), _w4a8_modes()),
+    "int8_w4a8": QuantProfile("int8_w4a8", ("int8_w4a8",), (1,), (0, 1, 2, 3, 4), (201, 202, 203, 204), _w4a8_modes()),
 }
 
 

@@ -7,6 +7,7 @@
 
 #include "moe_w4a8_utils.h"
 #include "moe_w4a8_config.h"
+#include "moe_w4a8_wasp.h"
 
 template <
     typename scalar_t,
