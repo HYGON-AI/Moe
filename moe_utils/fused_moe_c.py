@@ -2563,6 +2563,9 @@ def _mode_tiles(quant, stage, routing, family, bm, profile):
             if profile == 101:
                 assert bm in (64, 128, 192, 256)
                 return 256
+            if profile in (401, 402):
+                assert bm == 256
+                return 512
             assert bm == 128 and profile in (201, 301)
             return 512
         assert bm in (16, 32, 48, 64)
@@ -2630,7 +2633,8 @@ def validate_channelwise_reduce_k(quant, mode, reduce_k, is_bottom, out_n=None):
     if quant == "int8_w4a8":
         assert routing == 1 and family in (0, 1, 2, 3, 4), context + ": unsupported family/routing"
         if family == 4:
-            pass  # W4A8 WASP / M3-BF / BK128 accepts reduction K aligned to 128.
+            if profile in (401, 402):
+                step, minimum = 256, 256
         elif up and family == 0:
             assert (bm, profile) == (16, 104), context + ": unsupported decode profile"
             step, minimum = 512, 512

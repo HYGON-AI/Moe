@@ -411,6 +411,12 @@ class ModeDescriptorsTest(unittest.TestCase):
             bk128 = profile.descriptor(mode(stage, 1, 4, 128, 301))
             self.assertEqual((bk128.kernel, bk128.bm, bk128.bn, bk128.bk), ("launch_moe_w4a8_bk128_bn512", 128, 512, 128))
             self.assertIsNone(bk128.validate(shape(n=2048, k=6144, m=16384)))
+            for prof in (401, 402):
+                bm256 = profile.descriptor(mode(stage, 1, 4, 256, prof))
+                self.assertEqual((bm256.kernel, bm256.bm, bm256.bn, bm256.bk), ("launch_moe_w4a8_bm256_bn512", 256, 512, 128))
+                self.assertIsNone(bm256.validate(shape(n=2048, k=6144, m=16384)))
+                if stage == 1:
+                    self.assertIsNotNone(bm256.validate(shape(n=128, k=6144, m=4096)))
 
 
 if __name__ == "__main__":

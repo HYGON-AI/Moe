@@ -115,6 +115,9 @@ void launch_moe_w4a8_wasp_4p8c_bn512(const GemmParams_w4a8<char, OutT> &params);
 template <bool FirstStage, int BlockM, typename OutT>
 void launch_moe_w4a8_bk128_bn512(const GemmParams_w4a8<char, OutT> &params);
 
+template <bool FirstStage, bool B_SLC, typename OutT>
+void launch_moe_w4a8_bm256_bn512(const GemmParams_w4a8<char, OutT> &params);
+
 template <typename scalar_t>
 using KernelFunc_w4a8 = std::function<void(const GemmParams_w4a8<char, scalar_t> &)>;
 
@@ -172,7 +175,11 @@ using KernelFunc_w4a8 = std::function<void(const GemmParams_w4a8<char, scalar_t>
     {MOE_W4A8_MODE(STAGE, 1, 4, 128, 201),                                                                                     \
      [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_wasp_4p8c_bn512<(STAGE) == 1, 128, scalar_t>(p); }},       \
     {MOE_W4A8_MODE(STAGE, 1, 4, 128, 301),                                                                                     \
-     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bk128_bn512<(STAGE) == 1, 128, scalar_t>(p); }}
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bk128_bn512<(STAGE) == 1, 128, scalar_t>(p); }},           \
+    {MOE_W4A8_MODE(STAGE, 1, 4, 256, 401),                                                                                     \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bm256_bn512<(STAGE) == 1, false, scalar_t>(p); }},         \
+    {MOE_W4A8_MODE(STAGE, 1, 4, 256, 402),                                                                                     \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bm256_bn512<(STAGE) == 1, true, scalar_t>(p); }}
 
 template <typename scalar_t>
 static std::unordered_map<int, KernelFunc_w4a8<scalar_t>> kernel_maps_gemm1_decode_w4a8 = {

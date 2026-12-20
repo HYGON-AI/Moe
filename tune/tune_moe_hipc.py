@@ -363,6 +363,7 @@ def _w4a8_modes() -> Dict[int, Tuple[int, ...]]:
     gemm1 += _nloop_modes(1, 1, 2, bms, (1, 2, 3, 4, 5))
     gemm1 += [(1, 1, 4, bm, 101) for bm in wasp_bms]
     gemm1 += [(1, 1, 4, 128, profile) for profile in (201, 301)]
+    gemm1 += [(1, 1, 4, 256, profile) for profile in (401, 402)]
 
     gemm2 = []
     gemm2 += _decode_modes(2, 1, {16: (101,), 32: (102,), 48: (103,), 64: (104,)})
@@ -371,6 +372,7 @@ def _w4a8_modes() -> Dict[int, Tuple[int, ...]]:
     gemm2 += _nloop_modes(2, 1, 3, bms, (1, 2, 3, 4))
     gemm2 += [(2, 1, 4, bm, 101) for bm in wasp_bms]
     gemm2 += [(2, 1, 4, 128, profile) for profile in (201, 301)]
+    gemm2 += [(2, 1, 4, 256, profile) for profile in (401, 402)]
     return {1: _modes(gemm1), 2: _modes(gemm2)}
 
 
@@ -406,6 +408,15 @@ def _describe_mode(quant: str, cand: Candidate) -> ModeDescriptor:
                 family=cand.family, kernel="launch_moe_w4a8_m3_bf",
                 bm=cand.bm, bn=256, bk=64, wm=cand.bm, wn=32, wk=64,
                 stages=2, nloop=1, k_step=128, min_reduce_k=128,
+                input_dtypes=("bf16", "fp16"), recommended_m_min=513,
+                source="csrc_for_aiter/936_938/moe_w4a8_wasp.h",
+            )
+        if cand.profile in (401, 402):
+            return ModeDescriptor(
+                quant=quant, mode=cand.mode, stage=cand.stage, sorting=cand.sorting,
+                family=cand.family, kernel="launch_moe_w4a8_bm256_bn512",
+                bm=cand.bm, bn=512, bk=128, wm=128, wn=64, wk=128,
+                stages=2, nloop=1, k_step=256, min_reduce_k=256,
                 input_dtypes=("bf16", "fp16"), recommended_m_min=513,
                 source="csrc_for_aiter/936_938/moe_w4a8_wasp.h",
             )

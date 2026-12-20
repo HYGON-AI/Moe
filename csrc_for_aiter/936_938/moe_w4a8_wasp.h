@@ -4,6 +4,7 @@
 //  - M3-BF (BM=64/128/192/256 x BN256 x BK64, 8 waves x 2 blocks/CU, branch-free steady-state K-loop)
 //  - 4P+8C WASP (BM128 x BN512 x BK128, 4 A-producers + 8 staggered consumers, 1 block/CU)
 //  - BK128 Rolling (BM128 x BN512 x BK128, 8 waves x 2 blocks/CU, rolling packed B-prefetch)
+//  - BM256xBN512xBK128 (BM256 x BN512 x BK128, 16 waves x 1 block/CU, hoisted A-load + optional B slc)
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -1118,6 +1119,317 @@ void w4a8_bk128_bn512_moe_kernel(W4A8WaspParams<OutT> p) {
     }
 }
 
+// ============================================================================
+// Kernel 4: BM256 x BN512 x BK128 (16 waves, 1 block/CU, 64KB LDS, 0 spill)
+//   - B_SLC=false (profile 401): standard L2 B-caching (best when >1 blk/expert, e.g. 8K-16K)
+//   - B_SLC=true  (profile 402): streaming L2 bypass for B to keep A hot in L2 (best at 1K-6K)
+// ============================================================================
+template <bool FirstStage, bool B_SLC, int M_TILES_TOT, typename OutT>
+__device__ __forceinline__ void compute_tile_bm256_bn512(
+    const W4A8WaspParams<OutT>& p, int bx, int by, int expert) {
+    constexpr int HALF_STAGE = 16384; // 256 * 64
+    constexpr int FULL_STAGE = 32768; // 256 * 128
+
+    const int tid = threadIdx.x;
+    const int wave = __builtin_hcu_readfirstlane(tid >> 6);
+    const int lane = tid & 63;
+    const int wm = __builtin_hcu_readfirstlane(wave >> 3);
+    const int wn = __builtin_hcu_readfirstlane(wave & 7);
+    const uint32_t base = __builtin_hcu_readfirstlane(static_cast<uint32_t>(by) * 256u);
+
+    constexpr int W0_TILES = M_TILES_TOT >= 8 ? 8 : M_TILES_TOT;
+    constexpr int W1_TILES = M_TILES_TOT > 8 ? (M_TILES_TOT - 8) : 0;
+
+    extern __shared__ int8_t smem[];
+    const uint32_t read_a_base = static_cast<uint32_t>(reinterpret_cast<size_t>(smem))
+                                 + static_cast<uint32_t>(wm * 8192)
+                                 + static_cast<uint32_t>((lane & 15) * 64 + (((lane >> 4) ^ (lane & 3)) * 16));
+
+    const buffer_rsrc_t ar = make_buffer_rsrc(p.a_ptr, p.num_a_rows * p.k);
+    uint32_t av = 0x80000000u;
+    if (wave < M_TILES_TOT) {
+        const uint32_t srow = base + static_cast<uint32_t>(wave * 16 + (lane >> 2));
+        if (srow < p.sorted_token_lens) {
+            const int32_t tok = p.sorted_token_ids[srow];
+            if (tok >= 0 && static_cast<uint32_t>(tok) < p.num_valid_tokens) {
+                av = a_row_from_slot<FirstStage>(static_cast<uint32_t>(tok), p.top_k, p.top_k_shift) * p.k
+                     + static_cast<uint32_t>(((tid & 3) ^ ((tid >> 2) & 3)) << 4);
+            }
+        }
+    }
+
+    const char* be = reinterpret_cast<const char*>(p.b_ptr) + static_cast<int64_t>(expert) * p.n * p.k / 2;
+    const buffer_rsrc_t br = make_buffer_rsrc(be, 0x80000000u);
+    const uint32_t n32 = p.n >> 5;
+    const uint32_t b_lane = static_cast<uint32_t>((lane >> 4) * 256 + (lane & 15) * 16);
+
+    auto load_a = [&]<int STAGE_BUF>(int stage) {
+        if (wave < M_TILES_TOT) {
+            const uint32_t m0_0 = static_cast<uint32_t>(STAGE_BUF * FULL_STAGE + wave * 1024);
+            const uint32_t m0_1 = m0_0 + HALF_STAGE;
+            const uint32_t off0 = static_cast<uint32_t>(stage * 128);
+            const uint32_t off1 = off0 + 64u;
+            asm volatile(
+                "s_mov_b32 m0, %1\n\t"
+                "buffer_load_dwordx4 %0, %3, %4 offen lds\n\t"
+                "s_mov_b32 m0, %2\n\t"
+                "buffer_load_dwordx4 %0, %3, %5 offen lds\n"
+                :: "v"(av), "s"(m0_0), "s"(m0_1), "s"(ar), "s"(off0), "s"(off1)
+                : "memory");
+        }
+        __builtin_hcu_sched_barrier(0);
+    };
+
+    const int stages = static_cast<int>(p.k >> 7);
+
+    if (wm == 1 && W1_TILES == 0) {
+        load_a.template operator()<0>(0);
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n" ::: "memory");
+        barrier();
+        for (int s = 0; s < stages - 1; ++s) barrier();
+        barrier();
+        return;
+    }
+
+    auto run_wave = [&]<int MT>() {
+        vec4_int acc[MT][4];
+        dword4_t packed[2][2];
+        union Reg8 { dword2_t d2; vec8_int8 i8; } bd[2];
+        union Reg16 { dword4_t d4; vec8_int8 i8[2]; } a[MT];
+
+        auto load_b_half = [&]<int BUF>(int k64) {
+            const uint32_t soff = __builtin_hcu_readfirstlane(
+                static_cast<uint32_t>((static_cast<uint32_t>(k64) * n32 + static_cast<uint32_t>(bx * 16 + wn * 2)) * 1024u));
+            auto* r = packed[BUF];
+            if constexpr (B_SLC) {
+                asm volatile(
+                    "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0 slc\n\t"
+                    "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024 slc\n"
+                    : "=&v"(r[0]), "=&v"(r[1])
+                    : "v"(b_lane), "s"(br), "s"(soff) : "memory");
+            } else {
+                asm volatile(
+                    "buffer_load_dwordx4 %0, %2, %3, %4 offen offset:0\n\t"
+                    "buffer_load_dwordx4 %1, %2, %3, %4 offen offset:1024\n"
+                    : "=&v"(r[0]), "=&v"(r[1])
+                    : "v"(b_lane), "s"(br), "s"(soff) : "memory");
+            }
+            __builtin_hcu_sched_barrier(0);
+        };
+
+        auto read_a = [&]<int BUF, int HALF>() {
+            const uint32_t off = read_a_base + static_cast<uint32_t>(BUF * FULL_STAGE + HALF * HALF_STAGE);
+            auto* r = a;
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                asm volatile("ds_read_b128 %0, %1 offset:%c2\n"
+                             : "=&v"(r[mi].d4) : "v"(off), "n"(mi * 1024) : "memory");
+            }
+        };
+
+        auto decode_nt = [&]<int BUF, int NG, int NT>() {
+            union Pair { uint64_t q; uint32_t d[2]; } src, shift;
+            src.d[0] = static_cast<uint32_t>(packed[BUF][NG][NT * 2]);
+            src.d[1] = static_cast<uint32_t>(packed[BUF][NG][NT * 2 + 1]);
+            asm volatile("v_lshlrev_b64 %0,4,%1\n" : "=v"(shift.q) : "v"(src.q));
+            bd[0].d2 = {static_cast<int32_t>(src.d[0] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[0] & 0xf0f0f0f0u)};
+            bd[1].d2 = {static_cast<int32_t>(src.d[1] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[1] & 0xf0f0f0f0u)};
+        };
+
+        constexpr int HALF_M = (MT + 1) / 2;
+        auto mma_nt = [&]<int NG, int NT, int G, bool FIRST>() {
+            constexpr int m_start = G * HALF_M;
+            constexpr int m_end = (G == 0) ? HALF_M : MT;
+#pragma unroll
+            for (int mi = m_start; mi < m_end; ++mi) {
+                if constexpr (FIRST) {
+                    vec4_int zero = {};
+                    auto* c = acc; auto* ar_r = a; auto* br_r = bd;
+                    asm volatile("v_mmac_i32_16x16x32_i8 %0,%1,%2,%3\n"
+                                 : "=&v"(c[mi][NG * 2 + NT])
+                                 : "v"(ar_r[mi].i8[0]), "v"(br_r[0].i8), "v"(zero));
+                } else {
+                    acc[mi][NG * 2 + NT] = mmac_4interleave_i8(a[mi].i8[0], bd[0].i8, acc[mi][NG * 2 + NT]);
+                }
+            }
+#pragma unroll
+            for (int mi = m_start; mi < m_end; ++mi) {
+                acc[mi][NG * 2 + NT] = mmac_4interleave_i8(a[mi].i8[1], bd[1].i8, acc[mi][NG * 2 + NT]);
+            }
+        };
+
+        load_a.template operator()<0>(0);
+        load_b_half.template operator()<0>(0);
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n" ::: "memory");
+        barrier();
+
+        auto step = [&]<int CUR, bool FIRST, bool HAS_NEXT>(int stage) {
+            constexpr int NXT = CUR ^ 1;
+            read_a.template operator()<CUR, 0>();
+            asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(packed[0][0]), "+v"(packed[0][1]) :: "memory");
+            __builtin_hcu_sched_barrier(0);
+            if constexpr (HAS_NEXT) {
+                load_a.template operator()<NXT>(stage + 1);
+            }
+            load_b_half.template operator()<1>(stage * 2 + 1);
+
+            decode_nt.template operator()<0, 0, 0>();
+            asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(MT - HALF_M) : "memory");
+            __builtin_hcu_sched_barrier(0);
+            mma_nt.template operator()<0, 0, 0, FIRST>();
+            if constexpr (MT > HALF_M) {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                __builtin_hcu_sched_barrier(0);
+                mma_nt.template operator()<0, 0, 1, FIRST>();
+            }
+            decode_nt.template operator()<0, 0, 1>();
+            mma_nt.template operator()<0, 1, 0, FIRST>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<0, 1, 1, FIRST>();
+            decode_nt.template operator()<0, 1, 0>();
+            mma_nt.template operator()<1, 0, 0, FIRST>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<1, 0, 1, FIRST>();
+            decode_nt.template operator()<0, 1, 1>();
+            mma_nt.template operator()<1, 1, 0, FIRST>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<1, 1, 1, FIRST>();
+
+            read_a.template operator()<CUR, 1>();
+            asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(packed[1][0]), "+v"(packed[1][1]) :: "memory");
+            __builtin_hcu_sched_barrier(0);
+            if constexpr (HAS_NEXT) {
+                load_b_half.template operator()<0>((stage + 1) * 2);
+            }
+            decode_nt.template operator()<1, 0, 0>();
+            asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(MT - HALF_M) : "memory");
+            __builtin_hcu_sched_barrier(0);
+            mma_nt.template operator()<0, 0, 0, false>();
+            if constexpr (MT > HALF_M) {
+                asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+                __builtin_hcu_sched_barrier(0);
+                mma_nt.template operator()<0, 0, 1, false>();
+            }
+            decode_nt.template operator()<1, 0, 1>();
+            mma_nt.template operator()<0, 1, 0, false>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<0, 1, 1, false>();
+            decode_nt.template operator()<1, 1, 0>();
+            mma_nt.template operator()<1, 0, 0, false>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<1, 0, 1, false>();
+            decode_nt.template operator()<1, 1, 1>();
+            mma_nt.template operator()<1, 1, 0, false>();
+            if constexpr (MT > HALF_M) mma_nt.template operator()<1, 1, 1, false>();
+
+            if constexpr (HAS_NEXT) {
+                barrier();
+            }
+        };
+
+        step.template operator()<0, true, true>(0);
+#pragma unroll 1
+        for (int k = 1; k < stages - 1; k += 2) {
+            step.template operator()<1, false, true>(k);
+            step.template operator()<0, false, true>(k + 1);
+        }
+        step.template operator()<1, false, false>(stages - 1);
+
+        barrier();
+        const uint32_t row = (b_lane >> 4) & 15u;
+        const uint32_t cg = b_lane >> 8;
+        const float* sa = p.scale_a_ptr;
+        const float* sb = p.scale_b_ptr + static_cast<int64_t>(expert) * p.n;
+        const uint32_t wave_col = __builtin_hcu_readfirstlane(static_cast<uint32_t>(bx * 512 + wn * 64));
+        const uint32_t col_base = wave_col + cg * 8u;
+        const buffer_rsrc_t dr = make_buffer_rsrc(p.d_ptr, 0xffffffffu);
+        const uint32_t lds_ep_base = static_cast<uint32_t>(reinterpret_cast<size_t>(smem))
+                                     + __builtin_hcu_readfirstlane(static_cast<uint32_t>(wave * 1024));
+        const uint32_t lds_ep_wr = lds_ep_base + (row * 16u + cg) * 4u;
+        const uint32_t lds_ep_rd = lds_ep_base + (row * 16u + cg * 4u) * 4u;
+        const uint32_t m_base = base + __builtin_hcu_readfirstlane(static_cast<uint32_t>(wm * 128));
+
+#pragma unroll
+        for (int nh = 0; nh < 2; ++nh) {
+            float bs[8];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                bs[2 * r]     = sb[wave_col + nh * 32u + r * 8u + cg * 2u];
+                bs[2 * r + 1] = sb[wave_col + nh * 32u + r * 8u + cg * 2u + 1u];
+            }
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                const uint32_t srow = m_base + static_cast<uint32_t>(mi * 16) + row;
+                int32_t tok = -1;
+                if (srow < p.sorted_token_lens) tok = p.sorted_token_ids[srow];
+                const bool valid = (tok >= 0) && (static_cast<uint32_t>(tok) < p.num_valid_tokens);
+                float as = 0.0f;
+                if (valid) {
+                    as = sa[a_row_from_slot<FirstStage>(static_cast<uint32_t>(tok), p.top_k, p.top_k_shift)];
+                    if constexpr (!FirstStage) as *= p.topk_weights_ptr[tok];
+                }
+                uint32_t p0 = pack_f32x2<OutT>(float(acc[mi][nh*2][0])*as*bs[0], float(acc[mi][nh*2+1][0])*as*bs[1]);
+                uint32_t p1 = pack_f32x2<OutT>(float(acc[mi][nh*2][1])*as*bs[2], float(acc[mi][nh*2+1][1])*as*bs[3]);
+                uint32_t p2 = pack_f32x2<OutT>(float(acc[mi][nh*2][2])*as*bs[4], float(acc[mi][nh*2+1][2])*as*bs[5]);
+                uint32_t p3 = pack_f32x2<OutT>(float(acc[mi][nh*2][3])*as*bs[6], float(acc[mi][nh*2+1][3])*as*bs[7]);
+                asm volatile(
+                    "ds_write_b32 %4, %0 offset:0\n\t"
+                    "ds_write_b32 %4, %1 offset:16\n\t"
+                    "ds_write_b32 %4, %2 offset:32\n\t"
+                    "ds_write_b32 %4, %3 offset:48\n\t"
+                    "s_waitcnt lgkmcnt(0)\n"
+                    :: "v"(p0), "v"(p1), "v"(p2), "v"(p3), "v"(lds_ep_wr) : "memory");
+                dword4_t out_vec;
+                asm volatile("ds_read_b128 %0, %1 offset:0\n\ts_waitcnt lgkmcnt(0)\n"
+                             : "=&v"(out_vec) : "v"(lds_ep_rd) : "memory");
+                if (valid) {
+                    const uint32_t boff = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(tok) * p.n + col_base + nh * 32u) * 2ull);
+                    asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                                 :: "v"(out_vec), "v"(boff), "s"(dr) : "memory");
+                }
+            }
+        }
+    };
+
+    if (wm == 0) {
+        run_wave.template operator()<W0_TILES>();
+    } else {
+        if constexpr (W1_TILES > 0) {
+            run_wave.template operator()<W1_TILES>();
+        }
+    }
+}
+
+template <bool FirstStage, bool B_SLC, typename OutT>
+__global__ __launch_bounds__(1024, 1)
+void w4a8_bm256_bn512_moe_kernel(W4A8WaspParams<OutT> p) {
+    const int bx = blockIdx.x;
+    const int by = blockIdx.y;
+    const uint32_t base = static_cast<uint32_t>(by) * 256u;
+    if (base >= static_cast<uint32_t>(__builtin_hcu_readfirstlane(p.num_tokens_post_pad[0]))) return;
+    const int expert = __builtin_hcu_readfirstlane(p.expert_ids[by]);
+    if (expert < 0) {
+        zero_remote_expert_tile<OutT, 256, 512, 1024>(p, bx, by);
+        return;
+    }
+
+    auto has = [&](uint32_t off) {
+        const uint32_t idx = base + off;
+        if (idx >= p.sorted_token_lens) return false;
+        const int32_t tok = __builtin_hcu_readfirstlane(p.sorted_token_ids[idx]);
+        return tok >= 0 && static_cast<uint32_t>(tok) < p.num_valid_tokens;
+    };
+    if (has(128u)) {
+        if (has(192u)) {
+            if (has(224u)) compute_tile_bm256_bn512<FirstStage, B_SLC, 16, OutT>(p, bx, by, expert);
+            else           compute_tile_bm256_bn512<FirstStage, B_SLC, 14, OutT>(p, bx, by, expert);
+        } else {
+            if (has(160u)) compute_tile_bm256_bn512<FirstStage, B_SLC, 12, OutT>(p, bx, by, expert);
+            else           compute_tile_bm256_bn512<FirstStage, B_SLC, 10, OutT>(p, bx, by, expert);
+        }
+    } else {
+        if (has(64u))      compute_tile_bm256_bn512<FirstStage, B_SLC, 8, OutT>(p, bx, by, expert);
+        else if (has(32u)) compute_tile_bm256_bn512<FirstStage, B_SLC, 4, OutT>(p, bx, by, expert);
+        else               compute_tile_bm256_bn512<FirstStage, B_SLC, 2, OutT>(p, bx, by, expert);
+    }
+}
+
 template <typename OutT>
 inline W4A8WaspParams<OutT> build_w4a8_wasp_params(const GemmParams_w4a8<char, OutT>& p) {
     int32_t top_k_shift = -1;
@@ -1208,5 +1520,25 @@ void launch_moe_w4a8_bk128_bn512(const GemmParams_w4a8<char, OutT>& p) {
     constexpr size_t kSmemBytes = 2u * 128u * 128u;
     hipLaunchKernelGGL(
         (moe_c_w4a8_wasp::w4a8_bk128_bn512_moe_kernel<FirstStage, OutT>),
+        grid, block, kSmemBytes, at::cuda::getCurrentHIPStream(), params);
+}
+
+template <bool FirstStage, bool B_SLC, typename OutT>
+void launch_moe_w4a8_bm256_bn512(const GemmParams_w4a8<char, OutT>& p) {
+    TORCH_CHECK(p.size_n % 512 == 0, "W4A8 BM256xBN512 requires size_n % 512 == 0, got ", p.size_n);
+    TORCH_CHECK(p.size_k >= 256 && p.size_k % 256 == 0, "W4A8 BM256xBN512 requires size_k >= 256 and % 256 == 0, got ", p.size_k);
+    TORCH_CHECK(FirstStage || p.topk_weights, "W4A8 BM256xBN512 GEMM2 requires topk_weights");
+    TORCH_CHECK(static_cast<uint64_t>(p.size_m) * p.size_k < 0x80000000ull,
+                "W4A8 BM256xBN512 input exceeds 2 GiB buffer addressing range");
+    TORCH_CHECK(static_cast<uint64_t>(p.size_n) * p.size_k / 2 < 0x80000000ull,
+                "W4A8 BM256xBN512 expert weights exceed 2 GiB buffer addressing range");
+    if (p.size_m == 0 || p.sorted_token_lens == 0) return;
+
+    auto params = moe_c_w4a8_wasp::build_w4a8_wasp_params<OutT>(p);
+    const dim3 grid(p.size_n / 512, (p.sorted_token_lens + 255) / 256, 1);
+    const dim3 block(1024, 1, 1);
+    constexpr size_t kSmemBytes = 2u * 256u * 128u;
+    hipLaunchKernelGGL(
+        (moe_c_w4a8_wasp::w4a8_bm256_bn512_moe_kernel<FirstStage, B_SLC, OutT>),
         grid, block, kSmemBytes, at::cuda::getCurrentHIPStream(), params);
 }
