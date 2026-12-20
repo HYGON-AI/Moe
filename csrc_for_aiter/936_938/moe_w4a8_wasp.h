@@ -343,16 +343,20 @@ void w4a8_m3_bf_kernel(W4A8WaspParams<OutT> p) {
 
     // Note: scale_b_ptr is already pre-divided by 16 (S/16) per Moe/aiter convention.
     // HIPC W4A8 column layout per 32-col wave tile: r in 0..3 -> col = wave_col + r * 8 + cg * 2 + {0, 1}.
+    // Transpose via wave-private 1 KB LDS slice (smem is idle post K-loop) to emit 16B coalesced stores.
+    barrier();
     const float* sa = p.scale_a_ptr;
     const float* sb = p.scale_b_ptr + static_cast<int64_t>(expert) * p.n;
-    const uint32_t wave_col = static_cast<uint32_t>(bx * 256 + wn * 32 + cg * 2);
+    const uint32_t wave_col = static_cast<uint32_t>(bx * 256 + wn * 32);
     float bs[8];
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        bs[2 * r]     = sb[wave_col + r * 8];
-        bs[2 * r + 1] = sb[wave_col + r * 8 + 1];
+        bs[2 * r]     = sb[wave_col + r * 8u + cg * 2u];
+        bs[2 * r + 1] = sb[wave_col + r * 8u + cg * 2u + 1u];
     }
 
+    uint32_t* wave_smem = reinterpret_cast<uint32_t*>(smem) + wn * 256;
+    const uint32_t col_base = wave_col + static_cast<uint32_t>(cg * 8);
     const buffer_rsrc_t dr = make_buffer_rsrc(p.d_ptr, 0xffffffffu);
     const uint64_t out_bytes = static_cast<uint64_t>(p.num_valid_tokens) * p.n * 2ull;
     const bool use_buf_store = (out_bytes < 0x80000000ull);
@@ -360,27 +364,31 @@ void w4a8_m3_bf_kernel(W4A8WaspParams<OutT> p) {
 #pragma unroll
     for (int mi = 0; mi < M_TILES; ++mi) {
         const uint32_t sorted_row = base + static_cast<uint32_t>(mi * 16 + row);
-        if (sorted_row >= p.sorted_token_lens) continue;
-        const int32_t tok_slot = p.sorted_token_ids[sorted_row];
+        const int32_t tok_slot = (sorted_row < p.sorted_token_lens) ? p.sorted_token_ids[sorted_row] : -1;
+        float as = 0.0f;
         if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
             const uint32_t a_row = a_row_from_slot<FirstStage>(static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
-            float as = sa[a_row];
+            as = sa[a_row];
             if constexpr (!FirstStage) {
                 as *= p.topk_weights_ptr[tok_slot];
             }
-            const uint64_t row_off = static_cast<uint64_t>(tok_slot) * p.n + wave_col;
+        }
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                float v0 = static_cast<float>(acc[mi][0][r]) * as * bs[2 * r];
-                float v1 = static_cast<float>(acc[mi][1][r]) * as * bs[2 * r + 1];
-                uint32_t pair = pack_f32x2<OutT>(v0, v1);
-                if (use_buf_store) {
-                    const uint32_t boff = static_cast<uint32_t>((row_off + r * 8u) * 2ull);
-                    asm volatile("buffer_store_dword %0, %1, %2, 0 offen slc\n"
-                                 :: "v"(pair), "v"(boff), "s"(dr) : "memory");
-                } else {
-                    *reinterpret_cast<uint32_t*>(p.d_ptr + row_off + r * 8u) = pair;
-                }
+        for (int r = 0; r < 4; ++r) {
+            float v0 = static_cast<float>(acc[mi][0][r]) * as * bs[2 * r];
+            float v1 = static_cast<float>(acc[mi][1][r]) * as * bs[2 * r + 1];
+            wave_smem[row * 16 + r * 4 + cg] = pack_f32x2<OutT>(v0, v1);
+        }
+        asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+        const dword4_t out_vec = *reinterpret_cast<const dword4_t*>(wave_smem + row * 16 + cg * 4);
+        if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
+            if (use_buf_store) {
+                const uint32_t boff = static_cast<uint32_t>((static_cast<uint64_t>(tok_slot) * p.n + col_base) * 2ull);
+                asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                             :: "v"(out_vec), "v"(boff), "s"(dr) : "memory");
+            } else {
+                *reinterpret_cast<dword4_t*>(
+                    p.d_ptr + static_cast<uint64_t>(tok_slot) * p.n + col_base) = out_vec;
             }
         }
     }
@@ -680,20 +688,23 @@ __device__ __forceinline__ void wasp_4p8c_consumer(
         }
     }
 
+    // Note: producers have already exited after the final barrier; consumers use wave-private 1 KB LDS slice.
     const float* sa = p.scale_a_ptr;
     const float* sb = p.scale_b_ptr + static_cast<int64_t>(expert) * p.n;
-    const uint32_t wave_col = static_cast<uint32_t>(bx * 512 + wn * 64 + cg * 2);
+    const uint32_t wave_col = static_cast<uint32_t>(bx * 512 + wn * 64);
     float bs[2][8];
 #pragma unroll
     for (int nh = 0; nh < 2; ++nh) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            bs[nh][2 * r]     = sb[wave_col + nh * 32u + r * 8u];
-            bs[nh][2 * r + 1] = sb[wave_col + nh * 32u + r * 8u + 1u];
+            bs[nh][2 * r]     = sb[wave_col + nh * 32u + r * 8u + cg * 2u];
+            bs[nh][2 * r + 1] = sb[wave_col + nh * 32u + r * 8u + cg * 2u + 1u];
         }
     }
 
+    uint32_t* wave_smem = reinterpret_cast<uint32_t*>(smem) + wn * 256;
     const uint32_t base = static_cast<uint32_t>(by) * 128u;
+    const uint32_t col_base = wave_col + static_cast<uint32_t>(cg * 8);
     const buffer_rsrc_t dr = make_buffer_rsrc(p.d_ptr, 0xffffffffu);
     const uint64_t out_bytes = static_cast<uint64_t>(p.num_valid_tokens) * p.n * 2ull;
     const bool use_buf_store = (out_bytes < 0x80000000ull);
@@ -701,29 +712,34 @@ __device__ __forceinline__ void wasp_4p8c_consumer(
 #pragma unroll
     for (int mi = 0; mi < M_TILES; ++mi) {
         const uint32_t sorted_row = base + static_cast<uint32_t>(mi * 16 + row);
-        if (sorted_row >= p.sorted_token_lens) continue;
         const int32_t tok_slot = p.sorted_token_ids[sorted_row];
+        float as = 0.0f;
         if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
             const uint32_t a_row = a_row_from_slot<FirstStage>(static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
-            float as = sa[a_row];
+            as = sa[a_row];
             if constexpr (!FirstStage) {
                 as *= p.topk_weights_ptr[tok_slot];
             }
-            const uint64_t row_off = static_cast<uint64_t>(tok_slot) * p.n + wave_col;
+        }
 #pragma unroll
-            for (int nh = 0; nh < 2; ++nh) {
+        for (int nh = 0; nh < 2; ++nh) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    float v0 = static_cast<float>(acc[mi][nh * 2][r]) * as * bs[nh][2 * r];
-                    float v1 = static_cast<float>(acc[mi][nh * 2 + 1][r]) * as * bs[nh][2 * r + 1];
-                    uint32_t pair = pack_f32x2<OutT>(v0, v1);
-                    if (use_buf_store) {
-                        const uint32_t boff = static_cast<uint32_t>((row_off + nh * 32u + r * 8u) * 2ull);
-                        asm volatile("buffer_store_dword %0, %1, %2, 0 offen slc\n"
-                                     :: "v"(pair), "v"(boff), "s"(dr) : "memory");
-                    } else {
-                        *reinterpret_cast<uint32_t*>(p.d_ptr + row_off + nh * 32u + r * 8u) = pair;
-                    }
+            for (int r = 0; r < 4; ++r) {
+                float v0 = static_cast<float>(acc[mi][nh * 2][r]) * as * bs[nh][2 * r];
+                float v1 = static_cast<float>(acc[mi][nh * 2 + 1][r]) * as * bs[nh][2 * r + 1];
+                wave_smem[row * 16 + r * 4 + cg] = pack_f32x2<OutT>(v0, v1);
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
+            const dword4_t out_vec = *reinterpret_cast<const dword4_t*>(wave_smem + row * 16 + cg * 4);
+            if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
+                if (use_buf_store) {
+                    const uint32_t boff = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(tok_slot) * p.n + col_base + nh * 32u) * 2ull);
+                    asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                                 :: "v"(out_vec), "v"(boff), "s"(dr) : "memory");
+                } else {
+                    *reinterpret_cast<dword4_t*>(
+                        p.d_ptr + static_cast<uint64_t>(tok_slot) * p.n + col_base + nh * 32u) = out_vec;
                 }
             }
         }
@@ -801,25 +817,22 @@ __device__ __forceinline__ void compute_tile_bk128(
     const int tid = threadIdx.x;
     const int wave = __builtin_hcu_readfirstlane(tid >> 6);
     const int lane = tid & 63;
-    const int row = lane & 15;
-    const int cg = lane >> 4;
     const int wn = wave;
-    const uint32_t base = static_cast<uint32_t>(by) * 128u;
+    const uint32_t base = __builtin_hcu_readfirstlane(static_cast<uint32_t>(by) * 128u);
 
     extern __shared__ int8_t smem[];
     const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<size_t>(smem));
+    const uint32_t read_a_base = lds_base + static_cast<uint32_t>((lane & 15) * 64 + (((lane >> 4) ^ (lane & 3)) * 16));
 
     const buffer_rsrc_t ar = make_buffer_rsrc(p.a_ptr, p.num_a_rows * p.k);
     uint32_t av = 0x80000000u;
     if (wave < M_TILES) {
         const uint32_t sorted_row = base + static_cast<uint32_t>(wave * 16 + (lane >> 2));
-        if (sorted_row < p.sorted_token_lens) {
-            const int32_t tok_slot = p.sorted_token_ids[sorted_row];
-            if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
-                const uint32_t a_row = a_row_from_slot<FirstStage>(
-                    static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
-                av = a_row * p.k + static_cast<uint32_t>(((tid & 3) ^ ((tid >> 2) & 3)) << 4);
-            }
+        const int32_t tok_slot = p.sorted_token_ids[sorted_row];
+        if (static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
+            const uint32_t a_row = a_row_from_slot<FirstStage>(
+                static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
+            av = a_row * p.k + static_cast<uint32_t>(((tid & 3) ^ ((tid >> 2) & 3)) << 4);
         }
     }
 
@@ -829,7 +842,7 @@ __device__ __forceinline__ void compute_tile_bk128(
 
     vec4_int acc[M_TILES][4];
     dword4_t packed[2][2];
-    union Reg8 { dword2_t d2; vec8_int8 i8; } bd[4];
+    union Reg8 { dword2_t d2; vec8_int8 i8; } bd[2];
     union Reg16 { dword4_t d4; vec8_int8 i8[2]; } a[M_TILES];
 
     auto load_a = [&](int stage) {
@@ -849,7 +862,7 @@ __device__ __forceinline__ void compute_tile_bk128(
         __builtin_hcu_sched_barrier(0);
     };
 
-    const uint32_t b_lane = static_cast<uint32_t>(cg * 256 + row * 16);
+    const uint32_t b_lane = static_cast<uint32_t>((lane >> 4) * 256 + (lane & 15) * 16);
     auto load_b_half = [&]<int BUF>(int k64) {
         const uint32_t soff = __builtin_hcu_readfirstlane(
             static_cast<uint32_t>((static_cast<uint32_t>(k64) * n32 + static_cast<uint32_t>(bx * 16 + wn * 2)) * 1024u));
@@ -870,7 +883,7 @@ __device__ __forceinline__ void compute_tile_bk128(
     };
 
     auto read_a = [&]<int BUF, int HALF>() {
-        const uint32_t off = lds_base + static_cast<uint32_t>(BUF * 16384 + HALF * 8192 + row * 64 + ((cg ^ (row & 3)) * 16));
+        const uint32_t off = read_a_base + static_cast<uint32_t>(BUF * 16384 + HALF * 8192);
         auto* r = a;
 #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
@@ -879,37 +892,31 @@ __device__ __forceinline__ void compute_tile_bk128(
         }
     };
 
-    auto decode = [&]<int BUF, int NG>() {
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            union Pair { uint64_t q; uint32_t d[2]; } src, shift;
-            src.d[0] = static_cast<uint32_t>(packed[BUF][NG][nt * 2]);
-            src.d[1] = static_cast<uint32_t>(packed[BUF][NG][nt * 2 + 1]);
-            asm volatile("v_lshlrev_b64 %0,4,%1\n" : "=v"(shift.q) : "v"(src.q));
-            bd[nt * 2].d2     = {static_cast<int32_t>(src.d[0] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[0] & 0xf0f0f0f0u)};
-            bd[nt * 2 + 1].d2 = {static_cast<int32_t>(src.d[1] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[1] & 0xf0f0f0f0u)};
-        }
+    auto decode_nt = [&]<int BUF, int NG, int NT>() {
+        union Pair { uint64_t q; uint32_t d[2]; } src, shift;
+        src.d[0] = static_cast<uint32_t>(packed[BUF][NG][NT * 2]);
+        src.d[1] = static_cast<uint32_t>(packed[BUF][NG][NT * 2 + 1]);
+        asm volatile("v_lshlrev_b64 %0,4,%1\n" : "=v"(shift.q) : "v"(src.q));
+        bd[0].d2 = {static_cast<int32_t>(src.d[0] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[0] & 0xf0f0f0f0u)};
+        bd[1].d2 = {static_cast<int32_t>(src.d[1] & 0xf0f0f0f0u), static_cast<int32_t>(shift.d[1] & 0xf0f0f0f0u)};
     };
 
     constexpr int HALF_M = (M_TILES + 1) / 2;
-    auto mma_group = [&]<int NG, int G, bool FIRST>() {
+    auto mma_nt = [&]<int NG, int NT, int G, bool FIRST>() {
         constexpr int m_start = G * HALF_M;
         constexpr int m_end = (G == 0) ? HALF_M : M_TILES;
 #pragma unroll
         for (int mi = m_start; mi < m_end; ++mi) {
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                if constexpr (FIRST) {
-                    vec4_int zero = {};
-                    auto* c = acc; auto* ar_r = a; auto* br_r = bd;
-                    asm volatile("v_mmac_i32_16x16x32_i8 %0,%1,%2,%3\n"
-                                 : "=&v"(c[mi][NG * 2 + nt])
-                                 : "v"(ar_r[mi].i8[0]), "v"(br_r[nt * 2].i8), "v"(zero));
-                } else {
-                    acc[mi][NG * 2 + nt] = mmac_4interleave_i8(a[mi].i8[0], bd[nt * 2].i8, acc[mi][NG * 2 + nt]);
-                }
-                acc[mi][NG * 2 + nt] = mmac_4interleave_i8(a[mi].i8[1], bd[nt * 2 + 1].i8, acc[mi][NG * 2 + nt]);
+            if constexpr (FIRST) {
+                vec4_int zero = {};
+                auto* c = acc; auto* ar_r = a; auto* br_r = bd;
+                asm volatile("v_mmac_i32_16x16x32_i8 %0,%1,%2,%3\n"
+                             : "=&v"(c[mi][NG * 2 + NT])
+                             : "v"(ar_r[mi].i8[0]), "v"(br_r[0].i8), "v"(zero));
+            } else {
+                acc[mi][NG * 2 + NT] = mmac_4interleave_i8(a[mi].i8[0], bd[0].i8, acc[mi][NG * 2 + NT]);
             }
+            acc[mi][NG * 2 + NT] = mmac_4interleave_i8(a[mi].i8[1], bd[1].i8, acc[mi][NG * 2 + NT]);
         }
     };
 
@@ -923,41 +930,61 @@ __device__ __forceinline__ void compute_tile_bk128(
     auto step = [&]<int CUR, bool FIRST>(int stage) {
         read_a.template operator()<CUR, 0>();
         wait_b.template operator()<0>();
-        decode.template operator()<0, 0>();
+        decode_nt.template operator()<0, 0, 0>();
         load_b_half.template operator()<1>(stage * 2 + 1);
         asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(M_TILES - HALF_M) : "memory");
         __builtin_hcu_sched_barrier(0);
-        mma_group.template operator()<0, 0, FIRST>();
+        mma_nt.template operator()<0, 0, 0, FIRST>();
         if constexpr (M_TILES > HALF_M) {
             asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
             __builtin_hcu_sched_barrier(0);
-            mma_group.template operator()<0, 1, FIRST>();
+            mma_nt.template operator()<0, 0, 1, FIRST>();
         }
-        decode.template operator()<0, 1>();
-        mma_group.template operator()<1, 0, FIRST>();
+        decode_nt.template operator()<0, 0, 1>();
+        mma_nt.template operator()<0, 1, 0, FIRST>();
         if constexpr (M_TILES > HALF_M) {
-            mma_group.template operator()<1, 1, FIRST>();
+            mma_nt.template operator()<0, 1, 1, FIRST>();
+        }
+        decode_nt.template operator()<0, 1, 0>();
+        mma_nt.template operator()<1, 0, 0, FIRST>();
+        if constexpr (M_TILES > HALF_M) {
+            mma_nt.template operator()<1, 0, 1, FIRST>();
+        }
+        decode_nt.template operator()<0, 1, 1>();
+        mma_nt.template operator()<1, 1, 0, FIRST>();
+        if constexpr (M_TILES > HALF_M) {
+            mma_nt.template operator()<1, 1, 1, FIRST>();
         }
 
         read_a.template operator()<CUR, 1>();
         wait_b.template operator()<1>();
-        decode.template operator()<1, 0>();
+        decode_nt.template operator()<1, 0, 0>();
         if (stage + 1 < stages) {
             load_a(stage + 1);
             load_b_half.template operator()<0>((stage + 1) * 2);
         }
         asm volatile("s_waitcnt lgkmcnt(%0)\n" :: "n"(M_TILES - HALF_M) : "memory");
         __builtin_hcu_sched_barrier(0);
-        mma_group.template operator()<0, 0, false>();
+        mma_nt.template operator()<0, 0, 0, false>();
         if constexpr (M_TILES > HALF_M) {
             asm volatile("s_waitcnt lgkmcnt(0)\n" ::: "memory");
             __builtin_hcu_sched_barrier(0);
-            mma_group.template operator()<0, 1, false>();
+            mma_nt.template operator()<0, 0, 1, false>();
         }
-        decode.template operator()<1, 1>();
-        mma_group.template operator()<1, 0, false>();
+        decode_nt.template operator()<1, 0, 1>();
+        mma_nt.template operator()<0, 1, 0, false>();
         if constexpr (M_TILES > HALF_M) {
-            mma_group.template operator()<1, 1, false>();
+            mma_nt.template operator()<0, 1, 1, false>();
+        }
+        decode_nt.template operator()<1, 1, 0>();
+        mma_nt.template operator()<1, 0, 0, false>();
+        if constexpr (M_TILES > HALF_M) {
+            mma_nt.template operator()<1, 0, 1, false>();
+        }
+        decode_nt.template operator()<1, 1, 1>();
+        mma_nt.template operator()<1, 1, 0, false>();
+        if constexpr (M_TILES > HALF_M) {
+            mma_nt.template operator()<1, 1, 1, false>();
         }
 
         if (stage + 1 < stages) {
@@ -974,49 +1001,76 @@ __device__ __forceinline__ void compute_tile_bk128(
         if (k + 1 < stages) step.template operator()<0, false>(k + 1);
     }
 
+    __builtin_hcu_sched_barrier(0);
+    const int ep_lane = threadIdx.x & 63;
+    const int row = ep_lane & 15;
+    const int cg = ep_lane >> 4;
     const float* sa = p.scale_a_ptr;
     const float* sb = p.scale_b_ptr + static_cast<int64_t>(expert) * p.n;
-    const uint32_t wave_col = static_cast<uint32_t>(bx * 512 + wn * 64 + cg * 2);
-    float bs[2][8];
+    const uint32_t wave_col = __builtin_hcu_readfirstlane(static_cast<uint32_t>(bx * 512 + wn * 64));
+    const uint32_t col_base = wave_col + static_cast<uint32_t>(cg * 8);
+    const buffer_rsrc_t dr = make_buffer_rsrc(p.d_ptr, 0xffffffffu);
+    const bool use_buf_store = __builtin_hcu_readfirstlane(
+        static_cast<uint64_t>(p.num_valid_tokens) * p.n * 2ull < 0x80000000ull ? 1 : 0) != 0;
+    const uint32_t lds_ep_base = static_cast<uint32_t>(reinterpret_cast<size_t>(smem))
+                                 + __builtin_hcu_readfirstlane(static_cast<uint32_t>(wn * 1024));
+    const uint32_t lds_ep_wr = lds_ep_base + static_cast<uint32_t>((row * 16 + cg) * 4);
+    const uint32_t lds_ep_rd = lds_ep_base + static_cast<uint32_t>((row * 16 + cg * 4) * 4);
+
 #pragma unroll
     for (int nh = 0; nh < 2; ++nh) {
+        float bs[8];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            bs[nh][2 * r]     = sb[wave_col + nh * 32u + r * 8u];
-            bs[nh][2 * r + 1] = sb[wave_col + nh * 32u + r * 8u + 1u];
+            bs[2 * r]     = sb[wave_col + nh * 32u + r * 8u + cg * 2u];
+            bs[2 * r + 1] = sb[wave_col + nh * 32u + r * 8u + cg * 2u + 1u];
         }
-    }
-
-    const buffer_rsrc_t dr = make_buffer_rsrc(p.d_ptr, 0xffffffffu);
-    const uint64_t out_bytes = static_cast<uint64_t>(p.num_valid_tokens) * p.n * 2ull;
-    const bool use_buf_store = (out_bytes < 0x80000000ull);
-
 #pragma unroll
-    for (int mi = 0; mi < M_TILES; ++mi) {
-        const uint32_t sorted_row = base + static_cast<uint32_t>(mi * 16 + row);
-        if (sorted_row >= p.sorted_token_lens) continue;
-        const int32_t tok_slot = p.sorted_token_ids[sorted_row];
-        if (tok_slot >= 0 && static_cast<uint32_t>(tok_slot) < p.num_valid_tokens) {
-            const uint32_t a_row = a_row_from_slot<FirstStage>(static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
-            float as = sa[a_row];
-            if constexpr (!FirstStage) {
-                as *= p.topk_weights_ptr[tok_slot];
+        for (int mi = 0; mi < M_TILES; ++mi) {
+            const int32_t tok_slot = p.sorted_token_ids[base + static_cast<uint32_t>(mi * 16 + row)];
+            const bool valid = static_cast<uint32_t>(tok_slot) < p.num_valid_tokens;
+            float as = 0.0f;
+            if (valid) {
+                const uint32_t a_row = a_row_from_slot<FirstStage>(
+                    static_cast<uint32_t>(tok_slot), p.top_k, p.top_k_shift);
+                as = sa[a_row];
+                if constexpr (!FirstStage) {
+                    as *= p.topk_weights_ptr[tok_slot];
+                }
             }
-            const uint64_t row_off = static_cast<uint64_t>(tok_slot) * p.n + wave_col;
-#pragma unroll
-            for (int nh = 0; nh < 2; ++nh) {
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    float v0 = static_cast<float>(acc[mi][nh * 2][r]) * as * bs[nh][2 * r];
-                    float v1 = static_cast<float>(acc[mi][nh * 2 + 1][r]) * as * bs[nh][2 * r + 1];
-                    uint32_t pair = pack_f32x2<OutT>(v0, v1);
-                    if (use_buf_store) {
-                        const uint32_t boff = static_cast<uint32_t>((row_off + nh * 32u + r * 8u) * 2ull);
-                        asm volatile("buffer_store_dword %0, %1, %2, 0 offen slc\n"
-                                     :: "v"(pair), "v"(boff), "s"(dr) : "memory");
-                    } else {
-                        *reinterpret_cast<uint32_t*>(p.d_ptr + row_off + nh * 32u + r * 8u) = pair;
-                    }
+            uint32_t p0 = pack_f32x2<OutT>(
+                static_cast<float>(acc[mi][nh * 2][0]) * as * bs[0],
+                static_cast<float>(acc[mi][nh * 2 + 1][0]) * as * bs[1]);
+            uint32_t p1 = pack_f32x2<OutT>(
+                static_cast<float>(acc[mi][nh * 2][1]) * as * bs[2],
+                static_cast<float>(acc[mi][nh * 2 + 1][1]) * as * bs[3]);
+            uint32_t p2 = pack_f32x2<OutT>(
+                static_cast<float>(acc[mi][nh * 2][2]) * as * bs[4],
+                static_cast<float>(acc[mi][nh * 2 + 1][2]) * as * bs[5]);
+            uint32_t p3 = pack_f32x2<OutT>(
+                static_cast<float>(acc[mi][nh * 2][3]) * as * bs[6],
+                static_cast<float>(acc[mi][nh * 2 + 1][3]) * as * bs[7]);
+            asm volatile(
+                "ds_write_b32 %4, %0 offset:0\n\t"
+                "ds_write_b32 %4, %1 offset:16\n\t"
+                "ds_write_b32 %4, %2 offset:32\n\t"
+                "ds_write_b32 %4, %3 offset:48\n\t"
+                "s_waitcnt lgkmcnt(0)\n"
+                :: "v"(p0), "v"(p1), "v"(p2), "v"(p3), "v"(lds_ep_wr) : "memory");
+            dword4_t out_vec;
+            asm volatile(
+                "ds_read_b128 %0, %1 offset:0\n\t"
+                "s_waitcnt lgkmcnt(0)\n"
+                : "=&v"(out_vec) : "v"(lds_ep_rd) : "memory");
+            if (valid) {
+                if (use_buf_store) {
+                    const uint32_t boff = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(tok_slot) * p.n + col_base + nh * 32u) * 2ull);
+                    asm volatile("buffer_store_dwordx4 %0, %1, %2, 0 offen slc\n"
+                                 :: "v"(out_vec), "v"(boff), "s"(dr) : "memory");
+                } else {
+                    *reinterpret_cast<dword4_t*>(
+                        p.d_ptr + static_cast<uint64_t>(tok_slot) * p.n + col_base + nh * 32u) = out_vec;
                 }
             }
         }
@@ -1024,7 +1078,7 @@ __device__ __forceinline__ void compute_tile_bk128(
 }
 
 template <bool FirstStage, typename OutT>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 2) __attribute__((amdgpu_waves_per_eu(4, 4)))
 void w4a8_bk128_bn512_moe_kernel(W4A8WaspParams<OutT> p) {
     const int bx = blockIdx.x;
     const int by = blockIdx.y;
