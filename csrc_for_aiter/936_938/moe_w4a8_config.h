@@ -176,6 +176,8 @@ using KernelFunc_w4a8 = std::function<void(const GemmParams_w4a8<char, scalar_t>
      [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_wasp_4p8c_bn512<(STAGE) == 1, 128, scalar_t>(p); }},       \
     {MOE_W4A8_MODE(STAGE, 1, 4, 128, 301),                                                                                     \
      [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bk128_bn512<(STAGE) == 1, 128, scalar_t>(p); }},           \
+    {MOE_W4A8_MODE(STAGE, 1, 4, 256, 301),                                                                                     \
+     [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bk128_bn512<(STAGE) == 1, 256, scalar_t>(p); }},           \
     {MOE_W4A8_MODE(STAGE, 1, 4, 256, 401),                                                                                     \
      [](const GemmParams_w4a8<char, scalar_t> &p) { launch_moe_w4a8_bm256_bn512<(STAGE) == 1, false, scalar_t>(p); }},         \
     {MOE_W4A8_MODE(STAGE, 1, 4, 256, 402),                                                                                     \

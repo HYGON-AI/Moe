@@ -1078,16 +1078,17 @@ __device__ __forceinline__ void compute_tile_bk128(
     }
 }
 
-template <bool FirstStage, typename OutT>
+template <bool FirstStage, int AlignBM, typename OutT>
 __global__ __launch_bounds__(512, 2) __attribute__((amdgpu_waves_per_eu(4, 4)))
 void w4a8_bk128_bn512_moe_kernel(W4A8WaspParams<OutT> p) {
+    static_assert(AlignBM == 128 || AlignBM == 256);
     const int bx = blockIdx.x;
     const int by = blockIdx.y;
     const uint32_t base = static_cast<uint32_t>(by) * 128u;
     const uint32_t total_padded = static_cast<uint32_t>(__builtin_hcu_readfirstlane(p.num_tokens_post_pad[0]));
     if (base >= total_padded) return;
 
-    const int expert = __builtin_hcu_readfirstlane(p.expert_ids[by]);
+    const int expert = __builtin_hcu_readfirstlane(p.expert_ids[AlignBM == 256 ? (by >> 1) : by]);
     if (expert < 0) {
         zero_remote_expert_tile<OutT, 128, 512, 512>(p, bx, by);
         return;
@@ -1099,6 +1100,10 @@ void w4a8_bk128_bn512_moe_kernel(W4A8WaspParams<OutT> p) {
         const int32_t tok = __builtin_hcu_readfirstlane(p.sorted_token_ids[idx]);
         return tok >= 0 && static_cast<uint32_t>(tok) < p.num_valid_tokens;
     };
+
+    if constexpr (AlignBM == 256) {
+        if (!has_row(0u)) return;
+    }
 
     if (has_row(64u)) {
         if (has_row(96u)) {
@@ -1504,7 +1509,7 @@ void launch_moe_w4a8_wasp_4p8c_bn512(const GemmParams_w4a8<char, OutT>& p) {
 
 template <bool FirstStage, int BlockM, typename OutT>
 void launch_moe_w4a8_bk128_bn512(const GemmParams_w4a8<char, OutT>& p) {
-    static_assert(BlockM == 128);
+    static_assert(BlockM == 128 || BlockM == 256);
     TORCH_CHECK(p.size_n % 512 == 0, "W4A8 BK128 requires size_n % 512 == 0, got ", p.size_n);
     TORCH_CHECK(p.size_k >= 128 && p.size_k % 128 == 0, "W4A8 BK128 requires size_k >= 128 and % 128 == 0, got ", p.size_k);
     TORCH_CHECK(FirstStage || p.topk_weights, "W4A8 BK128 GEMM2 requires topk_weights");
@@ -1519,7 +1524,7 @@ void launch_moe_w4a8_bk128_bn512(const GemmParams_w4a8<char, OutT>& p) {
     const dim3 block(512, 1, 1);
     constexpr size_t kSmemBytes = 2u * 128u * 128u;
     hipLaunchKernelGGL(
-        (moe_c_w4a8_wasp::w4a8_bk128_bn512_moe_kernel<FirstStage, OutT>),
+        (moe_c_w4a8_wasp::w4a8_bk128_bn512_moe_kernel<FirstStage, BlockM, OutT>),
         grid, block, kSmemBytes, at::cuda::getCurrentHIPStream(), params);
 }
 

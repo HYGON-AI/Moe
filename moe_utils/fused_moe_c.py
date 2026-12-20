@@ -2563,10 +2563,13 @@ def _mode_tiles(quant, stage, routing, family, bm, profile):
             if profile == 101:
                 assert bm in (64, 128, 192, 256)
                 return 256
+            if profile == 301:
+                assert bm in (128, 256)
+                return 512
             if profile in (401, 402):
                 assert bm == 256
                 return 512
-            assert bm == 128 and profile in (201, 301)
+            assert bm == 128 and profile == 201
             return 512
         assert bm in (16, 32, 48, 64)
         if family == 0:
