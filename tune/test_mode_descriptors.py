@@ -386,6 +386,12 @@ class ModeDescriptorsTest(unittest.TestCase):
         s = W4Shape(256, 640, 7168, 8, "bf16", [1, 1024], 72)
         candidates = generate_candidates(s, 9, "gfx938")
         self.assertEqual(len(candidates), len({c.mode for c in candidates}))
+        self.assertEqual(len(candidates), len({c.candidate_id for c in candidates}))
+        # Also verify candidate_id uniqueness on BN=512-eligible shapes (family=4 profiles 201/301/401/402)
+        s_glm5 = W4Shape(256, 2048, 6144, 8, "bf16", [1024, 8192], 80)
+        cands_glm5 = generate_candidates(s_glm5, 9, "gfx936")
+        self.assertEqual(len(cands_glm5), len({c.mode for c in cands_glm5}))
+        self.assertEqual(len(cands_glm5), len({c.candidate_id for c in cands_glm5}))
         self.assertTrue(any(c.gemm == "gemm2" for c in candidates))
         for c in candidates:
             desc = PROFILES["int8_w4a8"].descriptor(c.mode, shape(n=640))
@@ -393,6 +399,22 @@ class ModeDescriptorsTest(unittest.TestCase):
             self.assertEqual((c.block_size_n, c.block_size_k, c.n_loop), (desc.bn, desc.bk, desc.nloop))
             self.assertIsNone(desc.validate(shape(n=640)))
         self.assertFalse(any((c.mode // 100_000) % 10 == 3 for c in candidates))
+
+    def test_w4_wasp_family4_descriptors(self):
+        profile = PROFILES["int8_w4a8"]
+        for stage in (1, 2):
+            for bm in (128, 256):
+                bk128 = profile.descriptor(mode(stage, 1, 4, bm, 301))
+                self.assertEqual((bk128.kernel, bk128.bm, bk128.bn, bk128.bk), ("launch_moe_w4a8_bk128_bn512", bm, 512, 128))
+                self.assertIsNone(bk128.validate(shape(n=2048, k=6144, m=16384)))
+                if stage == 1:
+                    self.assertIsNotNone(bk128.validate(shape(n=128, k=6144, m=4096)))
+            for prof in (401, 402):
+                bm256 = profile.descriptor(mode(stage, 1, 4, 256, prof))
+                self.assertEqual((bm256.kernel, bm256.bm, bm256.bn, bm256.bk), ("launch_moe_w4a8_bm256_bn512", 256, 512, 128))
+                self.assertIsNone(bm256.validate(shape(n=2048, k=6144, m=16384)))
+                if stage == 1:
+                    self.assertIsNotNone(bm256.validate(shape(n=128, k=6144, m=4096)))
 
 
 if __name__ == "__main__":

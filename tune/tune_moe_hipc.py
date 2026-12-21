@@ -360,12 +360,14 @@ def _w4a8_modes() -> Dict[int, Tuple[int, ...]]:
     gemm1 += _decode_modes(1, 1, {16: (104,)})
     gemm1 += _ordinary_modes(1, 1, 1, ((16, 201), (32, 202), (48, 203), (64, 204)))
     gemm1 += _nloop_modes(1, 1, 2, bms, (1, 2, 3, 4, 5))
+    gemm1 += [(1, 1, 4, 128, 301), (1, 1, 4, 256, 301), (1, 1, 4, 256, 401), (1, 1, 4, 256, 402)]
 
     gemm2 = []
     gemm2 += _decode_modes(2, 1, {16: (101,), 32: (102,), 48: (103,), 64: (104,)})
     gemm2 += _ordinary_modes(2, 1, 1, ((16, 201), (32, 202), (48, 203), (64, 204)))
     gemm2 += _nloop_modes(2, 1, 2, bms, (1, 2, 3, 4))
     gemm2 += _nloop_modes(2, 1, 3, bms, (1, 2, 3, 4))
+    gemm2 += [(2, 1, 4, 128, 301), (2, 1, 4, 256, 301), (2, 1, 4, 256, 401), (2, 1, 4, 256, 402)]
     return {1: _modes(gemm1), 2: _modes(gemm2)}
 
 
@@ -393,6 +395,19 @@ def _describe_mode(quant: str, cand: Candidate) -> ModeDescriptor:
             recommended_m_min=513,
             source=("csrc_for_aiter/936_938/moe_w8a8_fp8_wasp.h"
                     if is_fp8 else "csrc_for_aiter/936_938/moe_w8a8_int8_wasp.h"),
+        )
+    if quant == "int8_w4a8" and cand.family == 4:
+        is_bm256 = cand.profile in (401, 402)
+        return ModeDescriptor(
+            quant=quant, mode=cand.mode, stage=cand.stage, sorting=cand.sorting,
+            family=cand.family,
+            kernel="launch_moe_w4a8_bm256_bn512" if is_bm256 else "launch_moe_w4a8_bk128_bn512",
+            bm=cand.bm, bn=512, bk=128, wm=128, wn=64, wk=128,
+            stages=2, nloop=1,
+            k_step=256 if is_bm256 else 128,
+            min_reduce_k=256 if is_bm256 else 128,
+            input_dtypes=("bf16", "fp16"), recommended_m_min=513,
+            source="csrc_for_aiter/936_938/moe_w4a8_wasp.h",
         )
     up_k = (2048, 3072, 4096, 6144, 7168)
     fp8_up_k = (1280, *up_k)
@@ -519,7 +534,7 @@ PROFILES: Dict[str, QuantProfile] = {
     "int4_w4a16": QuantProfile("int4_w4a16", ("int4_w4a16",), (0, 1), (0, 1, 3), (), W4A16_MODES_BY_STAGE),
     "fp8_w8a8": QuantProfile("fp8_w8a8", ("fp8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_fp8_modes()),
     "int8_w8a8": QuantProfile("int8_w8a8", ("int8_w8a8",), (0, 1), (0, 1, 2, 3), (201, 202, 203, 204), _w8a8_int8_modes()),
-    "int8_w4a8": QuantProfile("int8_w4a8", ("int8_w4a8",), (1,), (0, 1, 2, 3), (201, 202, 203, 204), _w4a8_modes()),
+    "int8_w4a8": QuantProfile("int8_w4a8", ("int8_w4a8",), (1,), (0, 1, 2, 3, 4), (201, 202, 203, 204), _w4a8_modes()),
 }
 
 
