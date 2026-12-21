@@ -386,6 +386,12 @@ class ModeDescriptorsTest(unittest.TestCase):
         s = W4Shape(256, 640, 7168, 8, "bf16", [1, 1024], 72)
         candidates = generate_candidates(s, 9, "gfx938")
         self.assertEqual(len(candidates), len({c.mode for c in candidates}))
+        self.assertEqual(len(candidates), len({c.candidate_id for c in candidates}))
+        # Also verify candidate_id uniqueness on BN=512-eligible shapes (family=4 profiles 201/301/401/402)
+        s_glm5 = W4Shape(256, 2048, 6144, 8, "bf16", [1024, 8192], 80)
+        cands_glm5 = generate_candidates(s_glm5, 9, "gfx936")
+        self.assertEqual(len(cands_glm5), len({c.mode for c in cands_glm5}))
+        self.assertEqual(len(cands_glm5), len({c.candidate_id for c in cands_glm5}))
         self.assertTrue(any(c.gemm == "gemm2" for c in candidates))
         for c in candidates:
             desc = PROFILES["int8_w4a8"].descriptor(c.mode, shape(n=640))

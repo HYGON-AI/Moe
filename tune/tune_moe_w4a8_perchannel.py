@@ -119,8 +119,9 @@ def generate_candidates(shape: Shape, max_nloop: int, arch: str = "gfx936") -> L
             continue
         if desc.validate(tune_shape) is not None:
             continue
+        prof_suffix = f"_p{desc.mode % 1000}" if desc.family == 4 else ""
         candidates.append(Candidate(
-            candidate_id=f"g{desc.stage}_f{desc.family}_bm{desc.bm}_bn{desc.bn}_bk{desc.bk}_nl{desc.nloop}",
+            candidate_id=f"g{desc.stage}_f{desc.family}_bm{desc.bm}_bn{desc.bn}_bk{desc.bk}_nl{desc.nloop}{prof_suffix}",
             gemm="gemm1" if desc.stage == 1 else "gemm2",
             mode=desc.mode, block_size_m=desc.bm, block_size_n=desc.bn,
             block_size_k=desc.bk, warp_m=desc.wm, warp_n=desc.wn,
