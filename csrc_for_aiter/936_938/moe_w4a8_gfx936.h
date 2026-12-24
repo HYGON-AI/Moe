@@ -70,7 +70,9 @@ __global__ void __launch_bounds__(256)
     ws[n] = reinterpret_cast<const F2*>(sw)[e * 1024 + bn * (WN / 2) + n * 16 + r];
 
   I4 acc[M][N][2] = {};
-#pragma unroll 2
+  // With the DTK 26.10 AITER VGPR flags a partial unroll stalls the
+  // four waves on the long K loop. Expose all eight independent K tiles.
+#pragma unroll 8
   for (int k = 0; k < 8; k++) {
     U4 a[M], b[N];
 #pragma unroll
