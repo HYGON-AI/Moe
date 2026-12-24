@@ -740,8 +740,9 @@ template <
     int GROUP_K,
     int STAGES,
     int N_LOOP_NUM,
-    bool mul_topk_weight> // true
-__global__ void __launch_bounds__(512, 1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP_GEMM1N256(
+    bool mul_topk_weight,
+    bool Gfx936Prefill = false>
+__global__ void __launch_bounds__((Gfx936Prefill ? 256 : 512), 1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_PREFILL_UP_GEMM1N256(
     const Element *__restrict__ input,
     const Element *__restrict__ qweight,
     scalar_t *__restrict__ output,
@@ -897,7 +898,19 @@ __global__ void __launch_bounds__(512, 1) MOE_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_P
 #pragma unroll
           for (int reg_id = 0; reg_id < 4; reg_id++)
           {
-            value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i] = b32_to_b16<scalar_t>(tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i]);
+            const float v = tmp[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i];
+            if constexpr (Gfx936Prefill) {
+              static_assert(std::is_same_v<scalar_t, __hip_bfloat16> && WARP_NUM == 4);
+              // Round to nearest even and keep a nonzero payload for NaNs.
+              const unsigned u = __float_as_uint(v);
+              const unsigned r = (u & 0x7fffffffU) > 0x7f800000U
+                  ? u | ((u & 0xffffU) ? 0x10000U : 0U)
+                  : u + 0x7fffU + ((u >> 16) & 1U);
+              value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i] =
+                  __builtin_bit_cast(__hip_bfloat16, static_cast<unsigned short>(r >> 16));
+            } else {
+              value[n_loop][min_tile_m][reg_id][min_tile_n * 2 + i] = b32_to_b16<scalar_t>(v);
+            }
           }
         }
       }
