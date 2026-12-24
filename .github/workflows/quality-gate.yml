@@ -21,3 +21,10 @@ jobs:
     # label array; Runner-group selection is managed by GitHub, not this input.
     permissions:
       contents: read
+
+  noreply_test:
+    name: Noreply test v2.0.18
+    if: github.event.pull_request.head.ref == 'test/noreply-gate-v2018' && github.event.pull_request.user.login == 'dddddddxl'
+    uses: HYGON-AI/quality-gate/.github/workflows/pr-quality-gate.yml@27b464def98499919a8e44f632e8f610a7899f95
+    permissions:
+      contents: read
