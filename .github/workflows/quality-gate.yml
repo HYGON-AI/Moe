@@ -26,5 +26,7 @@ jobs:
     name: Noreply test v2.0.18
     if: github.event.pull_request.head.ref == 'test/noreply-gate-v2018' && github.event.pull_request.user.login == 'dddddddxl'
     uses: HYGON-AI/quality-gate/.github/workflows/pr-quality-gate.yml@27b464def98499919a8e44f632e8f610a7899f95
+    with:
+      runner_labels: '["ubuntu-24.04"]'
     permissions:
       contents: read
